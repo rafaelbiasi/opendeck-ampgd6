@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.5] - 2026-12-14
+
+### 🐛 Bug Fixes
+
+- *(main)* Keep tokio threads alive so HID reads are not aborted, which dropped the device at random on Windows
+- *(main)* Stop render workers on shutdown, so the process no longer keeps the HID device open
+- *(device)* Recover after host crashes and failed connections: retry initialization with backoff, rescan the HID bus every 10s and, on Windows, exit when OpenDeck dies (adapted from shugotekitten/opendeck-ampgd6#9 by ElvenBless)
+- *(device)* Serialize HID writes so keepalive and brightness commands can't corrupt an image upload (ported from ciscosweater/opendeck-ampgd6)
+- *(device)* Send a keepalive every 8s on the 0007 revision, so the first press after idling is not lost
+- *(device)* Never drop render updates, and raise the stuck button timeout from 8s to 60s for intentional holds
+- *(mappings)* Use 112x112 images on the 0060 revision
+
+### 🎨 Styling
+
+- *(renderer)* Reduce button corner radius to 1
+
 ## [0.2.2] - 2026-04-19
 
 ### 🐛 Bug Fixes
