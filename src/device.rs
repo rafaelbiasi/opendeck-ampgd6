@@ -39,7 +39,6 @@ const IMAGE_CACHE_LIMIT: usize = 64;
 const PAGE_SWITCH_TIMEOUT: Duration = Duration::from_millis(300);
 const PAGE_SWITCH_QUIET: Duration = Duration::from_millis(100);
 const IMAGE_BATCH_WINDOW: Duration = Duration::from_millis(1);
-const BUTTON_CORNER_RADIUS: u32 = 1;
 // Long enough not to cut off intentional holds (push-to-talk, hold actions). A lost
 // release is also recovered as soon as the same key is pressed again.
 const STUCK_BUTTON_TIMEOUT: Duration = Duration::from_secs(60);
@@ -699,66 +698,8 @@ fn normalize_button_image(image: DynamicImage, width: u32, height: u32) -> Dynam
     let y = (height.saturating_sub(resized.height())) / 2;
 
     let _ = canvas.copy_from(&resized, x, y);
-    apply_rounded_corners(&mut canvas, BUTTON_CORNER_RADIUS);
 
     DynamicImage::ImageRgb8(canvas)
-}
-
-fn apply_rounded_corners(image: &mut RgbImage, radius: u32) {
-    let width = image.width();
-    let height = image.height();
-    let radius = radius.min(width / 2).min(height / 2);
-
-    if radius == 0 {
-        return;
-    }
-
-    let black = Rgb([0, 0, 0]);
-
-    // Only iterate the 4 corner regions — edge and center pixels are always inside.
-    let corners: [(u32, u32, u32, u32); 4] = [
-        (0, 0, radius, radius),
-        (width - radius, 0, width, radius),
-        (0, height - radius, radius, height),
-        (width - radius, height - radius, width, height),
-    ];
-    for (x0, y0, x1, y1) in corners {
-        for y in y0..y1 {
-            for x in x0..x1 {
-                if pixel_is_outside_rounded_rect(x, y, width, height, radius) {
-                    *image.get_pixel_mut(x, y) = black;
-                }
-            }
-        }
-    }
-}
-
-fn pixel_is_outside_rounded_rect(x: u32, y: u32, width: u32, height: u32, radius: u32) -> bool {
-    let right_start = width - radius;
-    let bottom_start = height - radius;
-    let radius_edge = u64::from(radius.saturating_sub(1));
-    let radius_squared = u64::from(radius) * u64::from(radius);
-
-    let dx = if x < radius {
-        Some(radius_edge - u64::from(x))
-    } else if x >= right_start {
-        Some(u64::from(x - right_start))
-    } else {
-        None
-    };
-
-    let dy = if y < radius {
-        Some(radius_edge - u64::from(y))
-    } else if y >= bottom_start {
-        Some(u64::from(y - bottom_start))
-    } else {
-        None
-    };
-
-    match (dx, dy) {
-        (Some(dx), Some(dy)) => dx * dx + dy * dy >= radius_squared,
-        _ => false,
-    }
 }
 
 fn blank_button_image(width: u32, height: u32) -> DynamicImage {
@@ -1596,8 +1537,8 @@ mod tests {
     use super::{
         DEVICE_RENDERERS, DeviceRenderHandle, render_worker,
         shutdown_renderers,
-        BatchedRenderOp, BUTTON_CORNER_RADIUS, KeyImage, KeyUpdate, PAGE_SWITCH_QUIET, PAGE_SWITCH_TIMEOUT,
-        RenderBatch, RenderCommand, apply_rounded_corners, build_render_assets, collect_page,
+        BatchedRenderOp, KeyImage, KeyUpdate, PAGE_SWITCH_QUIET, PAGE_SWITCH_TIMEOUT,
+        RenderBatch, RenderCommand, build_render_assets, collect_page,
         converted_image_cache_key, image_reports, normalize_button_image, plan_key_update,
     };
 
@@ -1893,29 +1834,13 @@ mod tests {
     }
 
     #[test]
-    fn rounded_corners_mask_all_four_corners_to_black() {
-        // Fixed radius: BUTTON_CORNER_RADIUS may be too small to mask any pixel.
-        let mut normalized = ImageBuffer::from_pixel(100, 100, Rgb([255, 255, 255]));
-
-        apply_rounded_corners(&mut normalized, 16);
-
-        assert_eq!(normalized.get_pixel(0, 0), &Rgb([0, 0, 0]));
-        assert_eq!(normalized.get_pixel(99, 0), &Rgb([0, 0, 0]));
-        assert_eq!(normalized.get_pixel(0, 99), &Rgb([0, 0, 0]));
-        assert_eq!(normalized.get_pixel(99, 99), &Rgb([0, 0, 0]));
-    }
-
-    #[test]
     fn normalized_image_preserves_center_content() {
         let source = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(100, 100, Rgb([255, 255, 255])));
 
         let normalized = normalize_button_image(source, 100, 100).to_rgb8();
 
         assert_eq!(normalized.get_pixel(50, 50), &Rgb([255, 255, 255]));
-        assert_eq!(
-            normalized.get_pixel(BUTTON_CORNER_RADIUS, BUTTON_CORNER_RADIUS),
-            &Rgb([255, 255, 255])
-        );
+        assert_eq!(normalized.get_pixel(0, 0), &Rgb([255, 255, 255]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
