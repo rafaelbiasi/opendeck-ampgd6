@@ -26,7 +26,7 @@ Requires OpenDeck 2.5.0 or newer
 
 ## Installation
 
-1. Download an archive from [releases](https://github.com/shugotekitten/opendeck-ampgd6/releases)
+1. Download an archive from [releases](https://github.com/rafaelbiasi/opendeck-ampgd6/releases)
 2. In OpenDeck: Plugins -> Install from file
 3. Linux: Download [udev rules](./40-opendeck-ampgd6.rules) and install them by copying into `/etc/udev/rules.d/` and running `sudo udevadm control --reload-rules`
 4. Unplug and plug again the device, restart OpenDeck

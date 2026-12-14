@@ -16,6 +16,43 @@
 
 - *(renderer)* Reduce button corner radius to 1
 
+## [0.2.4] - 2026-06-07
+
+### 🐛 Bug Fixes
+
+- *(mappings)* Fix a cut-off on the left side of the button image by reducing it from 105x105 to 100x100
+
+## [0.2.3] - 2026-06-06
+
+Merges the work from the ciscosweater and dieseld23 forks.
+
+### 🚀 Features
+
+- *(device)* Add support for the FIFINE Ampligame D6 Rev. 2 (3142:0060), including udev rules
+- *(renderer)* Add rounded corners to button images
+- *(ci)* Add a Raspberry Pi (aarch64 Linux) build workflow
+
+### 🐛 Bug Fixes
+
+- *(device)* Prevent duplicate device entries on reconnect
+- *(device)* Remove runtime panics on device event paths
+- *(inputs)* Recover from stuck buttons and ignore duplicate release events
+- *(renderer)* Stabilize key rendering and profile switching
+- *(main)* Handle Ctrl+C and connection errors on Windows
+
+### 🚜 Refactor
+
+- *(device)* Split the input and render pipelines
+
+### 📚 Documentation
+
+- Document known issues and the D6 Rev. 2 in the README
+
+### ⚡ Performance
+
+- *(renderer)* Cache converted images and skip redundant redraws and clears
+- *(device)* Reduce lock contention in input dispatch and yield between image writes to improve button responsiveness
+
 ## [0.2.2] - 2026-04-19
 
 ### 🐛 Bug Fixes
