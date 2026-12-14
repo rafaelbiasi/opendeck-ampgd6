@@ -1,7 +1,11 @@
-use device::{handle_error, handle_set_image};
-use mirajazz::device::Device;
+use device::{handle_error, handle_set_image, set_brightness, shutdown_renderers};
+use mirajazz::{device::Device, error::MirajazzError};
 use openaction::*;
-use std::{collections::HashMap, sync::Arc, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use tokio::sync::RwLock;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use watcher::watcher_task;
@@ -9,9 +13,14 @@ use watcher::watcher_task;
 #[cfg(not(target_os = "windows"))]
 use tokio::signal::unix::{SignalKind, signal};
 
+/// Upper bound for a clean exit. Longer than a single USB write timeout, so an
+/// in-flight write can finish, but a stuck device can't keep the process alive.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 mod device;
 mod inputs;
 mod mappings;
+mod parent_watchdog;
 mod watcher;
 
 pub static DEVICES: LazyLock<RwLock<HashMap<String, Arc<Device>>>> =
@@ -19,6 +28,15 @@ pub static DEVICES: LazyLock<RwLock<HashMap<String, Arc<Device>>>> =
 pub static TOKENS: LazyLock<RwLock<HashMap<String, CancellationToken>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 pub static TRACKER: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
+
+/// Handles a device error from an event handler. openaction holds the outbound
+/// manager lock while a handler runs and `handle_error` needs that same lock, so
+/// awaiting it in the handler would deadlock the whole plugin.
+fn report_error(id: String, err: MirajazzError) {
+    TRACKER.spawn(async move {
+        handle_error(&id, err).await;
+    });
+}
 
 struct GlobalEventHandler {}
 impl openaction::GlobalEventHandler for GlobalEventHandler {
@@ -58,7 +76,7 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
 
         if let Some(device) = device {
             if let Err(err) = handle_set_image(device.as_ref(), event).await {
-                handle_error(&id, err).await;
+                report_error(id, err);
             }
         } else {
             log::error!("Received event for unknown device: {}", event.device);
@@ -79,8 +97,8 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
         let device = DEVICES.read().await.get(&event.device).cloned();
 
         if let Some(device) = device {
-            if let Err(err) = device.set_brightness(event.brightness).await {
-                handle_error(&id, err).await;
+            if let Err(err) = set_brightness(device.as_ref(), &id, event.brightness).await {
+                report_error(id, err);
             }
         } else {
             log::error!("Received event for unknown device: {}", event.device);
@@ -99,6 +117,9 @@ async fn shutdown() {
     for (_, token) in tokens.iter() {
         token.cancel();
     }
+    drop(tokens);
+
+    shutdown_renderers().await;
 }
 
 async fn connect() -> EventHandlerResult {
@@ -125,8 +146,21 @@ async fn sigterm() -> EventHandlerResult {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> EventHandlerResult {
+/// Windows cancels a pending overlapped read when the thread that issued it exits.
+/// mirajazz's image conversion uses `block_in_place`, which turns worker threads into
+/// blocking threads that tokio stops after 10s idle, aborting the HID read with
+/// ERROR_OPERATION_ABORTED. Keep those threads alive; the pool reuses them.
+const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60 * 60 * 24 * 365);
+
+fn main() -> EventHandlerResult {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_keep_alive(THREAD_KEEP_ALIVE)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> EventHandlerResult {
     simplelog::TermLogger::init(
         simplelog::LevelFilter::Info,
         simplelog::Config::default(),
@@ -134,6 +168,9 @@ async fn main() -> EventHandlerResult {
         simplelog::ColorChoice::Never,
     )
     .unwrap_or_else(|err| eprintln!("Failed to initialize logger: {err}"));
+
+    // Leave no orphan behind if OpenDeck dies without closing the socket.
+    parent_watchdog::spawn();
 
     let result = tokio::select! {
         result = connect() => result,
@@ -147,7 +184,13 @@ async fn main() -> EventHandlerResult {
     log::info!("Waiting for tasks to finish");
 
     TRACKER.close();
-    TRACKER.wait().await;
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, TRACKER.wait())
+        .await
+        .is_err()
+    {
+        log::warn!("Tasks did not finish in {:?}, exiting anyway", SHUTDOWN_TIMEOUT);
+        std::process::exit(1);
+    }
 
     log::info!("Tasks are finished, exiting now");
 

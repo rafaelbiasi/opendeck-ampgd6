@@ -36,16 +36,37 @@ use crate::{
 const IMAGE_CACHE_LIMIT: usize = 64;
 const CLEAR_ALL_BATCH_WINDOW: Duration = Duration::from_millis(8);
 const IMAGE_BATCH_WINDOW: Duration = Duration::from_millis(1);
-const BUTTON_CORNER_RADIUS: u32 = 16;
-const STUCK_BUTTON_TIMEOUT: Duration = Duration::from_secs(8);
+const BUTTON_CORNER_RADIUS: u32 = 1;
+// Long enough not to cut off intentional holds (push-to-talk, hold actions). A lost
+// release is also recovered as soon as the same key is pressed again.
+const STUCK_BUTTON_TIMEOUT: Duration = Duration::from_secs(60);
 const HID_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const LARGE_BATCH_WRITE_DELAY: Duration = Duration::from_millis(1);
 const LARGE_BATCH_THRESHOLD: usize = 5;
-const RENDER_CHANNEL_CAPACITY: usize = 64;
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(8);
 const USB_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// A device can be temporarily unavailable while the host starts (another process
+// still holds it, USB enumeration is late, ...), so keep retrying.
+const INIT_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_INIT_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 static DEVICE_RENDERERS: LazyLock<Mutex<HashMap<String, Arc<DeviceRenderHandle>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// mirajazz locks the HID writer per report, so other commands (keepalive, brightness)
+/// could land in the middle of a multi-report image upload and corrupt the key. Every
+/// write to a registered device takes this per-device lock.
+static DEVICE_IO_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn device_io_lock(device_id: &str) -> Arc<Mutex<()>> {
+    DEVICE_IO_LOCKS
+        .lock()
+        .await
+        .entry(device_id.to_string())
+        .or_default()
+        .clone()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RenderCommand {
@@ -67,7 +88,9 @@ enum BatchedRenderOp {
 }
 
 struct DeviceRenderHandle {
-    command_tx: mpsc::Sender<RenderCommand>,
+    // Unbounded so updates are never dropped: the sender runs inside an openaction
+    // handler and must not block. The worker collapses the backlog into one batch.
+    command_tx: mpsc::UnboundedSender<RenderCommand>,
     shutdown_token: CancellationToken,
 }
 
@@ -83,6 +106,49 @@ struct ConvertedImageCacheKey {
     mirror: u8,
 }
 
+/// Connects to a device and brings it to a known state
+async fn init_device(candidate: &CandidateDevice) -> Result<Device, MirajazzError> {
+    log::info!("Connecting to device...");
+    let device = connect(candidate).await?;
+    log::info!("Device connected successfully");
+
+    if candidate.kind.supports_brightness() {
+        log::info!("Setting brightness...");
+        if let Err(e) = device.set_brightness(50).await {
+            log::warn!(
+                "Failed to set brightness (this may be normal for this device): {}",
+                e
+            );
+        } else {
+            log::info!("Brightness set successfully");
+        }
+    }
+
+    log::info!("Clearing all button images...");
+    if let Err(e) = clear_all_button_images_for_kind(&device, &candidate.id, &candidate.kind).await
+    {
+        log::warn!(
+            "Failed to clear all button images during init for device {}: {}",
+            candidate.id,
+            e
+        );
+    } else {
+        log::info!("Button images cleared successfully");
+    }
+
+    log::info!("Flushing device...");
+    if let Err(e) = device.flush().await {
+        log::warn!(
+            "Failed to flush device (this may be normal for this device): {}",
+            e
+        );
+    } else {
+        log::info!("Device flushed successfully");
+    }
+
+    Ok(device)
+}
+
 /// Initializes a device and listens for events
 pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
     log::info!("Running device task for {:?}", candidate);
@@ -96,63 +162,38 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
         log::debug!("Keepalive is disabled for {}", candidate.id);
     }
 
-    let device = async {
-        log::info!("Connecting to device...");
-        let device = connect(&candidate).await?;
-        log::info!("Device connected successfully");
+    let mut retry_delay = INIT_RETRY_DELAY;
+    let device = loop {
+        // Biased so a cancelled task never starts another connection attempt.
+        let attempt = tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            result = init_device(&candidate) => Some(result),
+        };
 
-        if candidate.kind.supports_brightness() {
-        log::info!("Setting brightness...");
-        if let Err(e) = device.set_brightness(50).await {
-            log::warn!(
-                "Failed to set brightness (this may be normal for this device): {}",
-                e
-
+        match attempt {
+            Some(Ok(device)) => break device,
+            Some(Err(err)) => {
+                // Do not call handle_error here: it cancels this task's own token and
+                // deregisters a device that was never registered.
+                log::error!(
+                    "Failed to initialize device {}: {}. Retrying in {:?}",
+                    candidate.id,
+                    err,
+                    retry_delay
                 );
-            } else {
-                log::info!("Brightness set successfully");
+            }
+            None => {
+                log::info!("Device task cancelled before {} connected", candidate.id);
+                return;
             }
         }
 
-        log::info!("Clearing all button images...");
-        if let Err(e) =
-            clear_all_button_images_for_kind(&device, &candidate.id, &candidate.kind).await
-        {    log::warn!(
-                "Failed to clear all button images during init for device {}: {}",
-               candidate.id, e
-
-            );
-        } else {
-            log::info!("Button images cleared successfully");
+        tokio::select! {
+            _ = tokio::time::sleep(retry_delay) => {}
+            _ = token.cancelled() => {}
         }
-
-        log::info!("Flushing device...");
-        if let Err(e) = device.flush().await {
-            log::warn!(
-                "Failed to flush device (this may be normal for this device): {}",
-                e
-
-            );
-        } else {
-            log::info!("Device flushed successfully");
-        }
-
-        Ok(device)
-    }
-    .await;
-
-    let device: Device = match device {
-        Ok(device) => device,
-        Err(err) => {
-            handle_error(&candidate.id, err).await;
-
-            log::error!(
-                "Had error during device init, finishing device task: {:?}",
-                candidate
-            );
-
-            return;
-        }
+        retry_delay = (retry_delay * 2).min(MAX_INIT_RETRY_DELAY);
     };
 
     log::info!("Registering device {}", candidate.id);
@@ -180,26 +221,83 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
             candidate.id
         );
         device.shutdown().await.ok();
+        // Release the claim on this device so the periodic rescan can try again.
+        if !token.is_cancelled() {
+            cleanup_device_state(&candidate.id).await;
+        }
         return;
     }
 
+    let device = Arc::new(device);
     DEVICES
         .write()
         .await
-        .insert(candidate.id.clone(), Arc::new(device));
+        .insert(candidate.id.clone(), device.clone());
 
     tokio::select! {
         _ = device_events_task(&candidate) => {},
+        _ = keepalive_task(&device, &candidate) => {},
         _ = token.cancelled() => {}
     };
 
     log::info!("Shutting down device {:?}", candidate);
 
-    if let Some(device) = DEVICES.read().await.get(&candidate.id).cloned() {
+    {
+        let io_lock = device_io_lock(&candidate.id).await;
+        let _io = io_lock.lock().await;
         device.shutdown().await.ok();
     }
 
+    // If the device was unplugged while it was still initializing, the cleanup ran
+    // before the insert above. A leftover entry would block every later rescan.
+    {
+        let mut devices = DEVICES.write().await;
+        if devices
+            .get(&candidate.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &device))
+        {
+            devices.remove(&candidate.id);
+        }
+    }
+    if !token.is_cancelled() {
+        cleanup_device_state(&candidate.id).await;
+    }
+
     log::info!("Device task finished for {:?}", candidate);
+}
+
+/// Sends a periodic heartbeat so the firmware does not go to sleep. Never returns.
+async fn keepalive_task(device: &Device, candidate: &CandidateDevice) {
+    if !candidate.kind.supports_keepalive() {
+        return std::future::pending().await;
+    }
+
+    let io_lock = device_io_lock(&candidate.id).await;
+    let mut interval = tokio::time::interval(KEEPALIVE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        interval.tick().await;
+
+        let _io = io_lock.lock().await;
+        match tokio::time::timeout(USB_WRITE_TIMEOUT, device.keep_alive()).await {
+            Ok(Ok(())) => log::trace!("Keepalive sent to {}", candidate.id),
+            // Not fatal: if the device is really gone, the reader reports it.
+            Ok(Err(err)) => log::warn!("Keepalive failed for {}: {}", candidate.id, err),
+            Err(_elapsed) => log::warn!("Keepalive timed out for {}", candidate.id),
+        }
+    }
+}
+
+/// Sets brightness without interleaving with an image upload
+pub async fn set_brightness(
+    device: &Device,
+    device_id: &str,
+    brightness: u8,
+) -> Result<(), MirajazzError> {
+    let io_lock = device_io_lock(device_id).await;
+    let _io = io_lock.lock().await;
+    device.set_brightness(brightness).await
 }
 
 /// Handles errors, returning true if should continue, returning false if an error is fatal
@@ -234,6 +332,14 @@ pub async fn cleanup_device_state(id: &str) {
     DEVICES.write().await.remove(id);
 
     if let Some(renderer) = DEVICE_RENDERERS.lock().await.remove(id) {
+        renderer.shutdown_token.cancel();
+    }
+}
+
+/// Stops every render worker. Workers own a sender to their own queue, so they never
+/// finish on their own and would keep `TRACKER.wait()` blocked on shutdown.
+pub async fn shutdown_renderers() {
+    for (_, renderer) in DEVICE_RENDERERS.lock().await.drain() {
         renderer.shutdown_token.cancel();
     }
 }
@@ -848,7 +954,7 @@ async fn get_device_renderer(
         Entry::Occupied(e) => Ok(e.get().clone()),
         Entry::Vacant(e) => {
             let kind = resolve_device_kind(device, device_id)?;
-            let (command_tx, command_rx) = mpsc::channel(RENDER_CHANNEL_CAPACITY);
+            let (command_tx, command_rx) = mpsc::unbounded_channel();
             let handle = Arc::new(DeviceRenderHandle {
                 command_tx,
                 shutdown_token: CancellationToken::new(),
@@ -873,19 +979,10 @@ async fn enqueue_render_command(
 ) -> Result<(), MirajazzError> {
     for _ in 0..2 {
         let renderer = get_device_renderer(device, device_id).await?;
-        match renderer.command_tx.try_send(command.clone()) {
-            Ok(()) => return Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                log::warn!(
-                    "Render queue is full for device {}, dropping command",
-                    device_id
-                );
-                return Ok(());
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                remove_renderer_handle(device_id, &renderer).await;
-            }
+        if renderer.command_tx.send(command.clone()).is_ok() {
+            return Ok(());
         }
+        remove_renderer_handle(device_id, &renderer).await;
     }
 
     log::warn!("Render queue is unavailable for device {}", device_id);
@@ -903,6 +1000,7 @@ async fn process_render_batch(
     clear_all: bool,
     batch: RenderBatch,
 ) -> Result<(), MirajazzError> {
+    let io_lock = device_io_lock(device_id).await;
     let mut writes_to_device = 0usize;
     let queued_ops = batch.iter().filter(|op| op.is_some()).count();
 
@@ -920,6 +1018,7 @@ async fn process_render_batch(
                 tokio::task::yield_now().await;
             }
         } else {
+            let _io = io_lock.lock().await;
             clear_all_button_images_with_assets(device, device_id, black_frames).await?;
             last_image_hashes.fill(None);
             writes_to_device += 1;
@@ -1049,6 +1148,8 @@ async fn process_render_batch(
     );
 
     if writes_to_device > 0 {
+        // Queued images are only sent to the device here.
+        let _io = io_lock.lock().await;
         match tokio::time::timeout(USB_WRITE_TIMEOUT, device.flush()).await {
             Ok(result) => result?,
             Err(_elapsed) => {
@@ -1065,7 +1166,7 @@ async fn render_worker(
     device_id: String,
     kind: Kind,
     handle: Arc<DeviceRenderHandle>,
-    mut command_rx: mpsc::Receiver<RenderCommand>,
+    mut command_rx: mpsc::UnboundedReceiver<RenderCommand>,
 ) {
     let (button_formats, black_frames) = match build_render_assets(&kind).await {
         Ok(assets) => assets,
@@ -1191,19 +1292,50 @@ pub async fn handle_set_image(device: &Device, evt: SetImageEvent) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use image::{DynamicImage, GenericImageView, ImageBuffer, Rgb};
     use mirajazz::types::{ImageMirroring, ImageMode, ImageRotation};
 
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
     use crate::mappings::{KEY_COUNT, Kind};
 
     use super::{
+        DEVICE_RENDERERS, DeviceRenderHandle, render_worker,
+        shutdown_renderers,
         BatchedRenderOp, BUTTON_CORNER_RADIUS, CLEAR_ALL_BATCH_WINDOW, IMAGE_BATCH_WINDOW,
-        RenderCommand, apply_render_command_to_batch, batch_contains_image_updates,
+        RenderCommand, apply_render_command_to_batch, apply_rounded_corners, batch_contains_image_updates,
         build_render_assets, converted_image_cache_key, empty_render_batch,
         follow_up_batch_window, normalize_button_image, should_apply_clear, should_apply_image,
     };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_stops_render_workers() {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let handle = Arc::new(DeviceRenderHandle {
+            command_tx,
+            shutdown_token: CancellationToken::new(),
+        });
+        DEVICE_RENDERERS
+            .lock()
+            .await
+            .insert("test-device".to_string(), handle.clone());
+        let worker = tokio::spawn(render_worker(
+            "test-device".to_string(),
+            Kind::AMPGD6,
+            handle,
+            command_rx,
+        ));
+
+        shutdown_renderers().await;
+
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("render worker did not stop")
+            .unwrap();
+    }
 
     #[test]
     fn duplicate_applied_image_is_skipped() {
@@ -1358,10 +1490,11 @@ mod tests {
     }
 
     #[test]
-    fn normalized_image_masks_all_four_corners_to_black() {
-        let source = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(100, 100, Rgb([255, 255, 255])));
+    fn rounded_corners_mask_all_four_corners_to_black() {
+        // Fixed radius: BUTTON_CORNER_RADIUS may be too small to mask any pixel.
+        let mut normalized = ImageBuffer::from_pixel(100, 100, Rgb([255, 255, 255]));
 
-        let normalized = normalize_button_image(source, 100, 100).to_rgb8();
+        apply_rounded_corners(&mut normalized, 16);
 
         assert_eq!(normalized.get_pixel(0, 0), &Rgb([0, 0, 0]));
         assert_eq!(normalized.get_pixel(99, 0), &Rgb([0, 0, 0]));
