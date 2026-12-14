@@ -44,7 +44,7 @@ The plugin adds these actions to the "Hardware" category:
 
 Pages are the profiles named with just a number: `1`, `2`, `3` and so on. Other profiles stay out of the way. Without any numbered profile, every profile is a page, starting with `Default`. Place the buttons on each page, preferably on the same keys.
 
-Page switching needs OpenDeck's `--process-message` command line option, which older versions don't have. On Linux it is faster with `gdbus` installed (part of GLib).
+Page switching needs OpenDeck 2.6.0 or newer. On Linux it is faster with `gdbus` installed (part of GLib).
 
 ### Animated GIFs
 
