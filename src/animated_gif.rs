@@ -18,7 +18,11 @@ use std::{
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, codecs::gif::GifDecoder};
 use lru::LruCache;
 use openaction::{OUTBOUND_EVENT_MANAGER, SettingsValue};
-use tokio::{process::Command, sync::Mutex, task::spawn_blocking};
+use tokio::{
+    process::Command,
+    sync::{Mutex, OnceCell},
+    task::spawn_blocking,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -70,8 +74,12 @@ struct GifKey {
 static ANIMATIONS: LazyLock<Mutex<HashMap<String, Animation>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Converted GIFs, so going back to a page doesn't decode them again
-static GIFS: LazyLock<Mutex<LruCache<GifKey, Arc<Vec<Frame>>>>> = LazyLock::new(|| {
+/// Frames of a GIF, once it is decoded
+type GifCell = Arc<OnceCell<Arc<Vec<Frame>>>>;
+
+/// Converted GIFs, so going back to a page doesn't decode them again. Keys that show the
+/// same GIF wait for a single decoding.
+static GIFS: LazyLock<Mutex<LruCache<GifKey, GifCell>>> = LazyLock::new(|| {
     Mutex::new(LruCache::new(
         NonZeroUsize::new(CACHED_GIFS).expect("cache limit must be non-zero"),
     ))
@@ -217,15 +225,22 @@ async fn load(
         size: metadata.len(),
         revision: kind.id_suffix(),
     };
-    if let Some(frames) = GIFS.lock().await.get(&key) {
-        return Ok(frames.clone());
-    }
+    let cell = GIFS
+        .lock()
+        .await
+        .get_or_insert(key, GifCell::default)
+        .clone();
 
-    let path = path.to_path_buf();
-    let token = token.clone();
-    let frames = Arc::new(spawn_blocking(move || decode(&path, &kind, &token)).await??);
-    GIFS.lock().await.put(key, frames.clone());
-    Ok(frames)
+    // If this key is gone before the end, the next one that waits decodes it again
+    let frames = cell
+        .get_or_try_init(|| async {
+            let path = path.to_path_buf();
+            let token = token.clone();
+            let frames = spawn_blocking(move || decode(&path, &kind, &token)).await??;
+            Ok::<_, GifError>(Arc::new(frames))
+        })
+        .await?;
+    Ok(frames.clone())
 }
 
 /// Decodes and converts a GIF one frame at a time, as a decoded frame can take megabytes
@@ -433,6 +448,28 @@ mod tests {
         let result = decode(&path, &Kind::AMPGD6, &token);
         std::fs::remove_file(path).unwrap();
         assert!(result.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keys_with_the_same_gif_share_its_frames() {
+        let path = std::env::temp_dir().join(format!("ampgd6-shared-{}.gif", std::process::id()));
+        GifEncoder::new(File::create(&path).unwrap())
+            .encode_frame(image::Frame::new(RgbaImage::new(2, 2)))
+            .unwrap();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let token = CancellationToken::new();
+
+        // A key that was removed must not break the others
+        let removed = load(&path, Kind::AMPGD6, &cancelled).await;
+        let (first, second) = tokio::join!(
+            load(&path, Kind::AMPGD6, &token),
+            load(&path, Kind::AMPGD6, &token)
+        );
+        std::fs::remove_file(path).unwrap();
+
+        assert!(removed.is_err());
+        assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
     }
 
     #[test]
