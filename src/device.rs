@@ -11,7 +11,6 @@ use mirajazz::{
 };
 use openaction::{OUTBOUND_EVENT_MANAGER, SetImageEvent};
 use std::{
-    array,
     collections::HashMap,
     hash::{Hash, Hasher},
     num::NonZeroUsize,
@@ -34,7 +33,10 @@ use crate::{
 };
 
 const IMAGE_CACHE_LIMIT: usize = 64;
-const CLEAR_ALL_BATCH_WINDOW: Duration = Duration::from_millis(8);
+// OpenDeck clears the screen on a page switch and only then renders and sends each key.
+// Wait for the whole page, so the old one is replaced at once instead of going black.
+const PAGE_SWITCH_TIMEOUT: Duration = Duration::from_millis(300);
+const PAGE_SWITCH_QUIET: Duration = Duration::from_millis(100);
 const IMAGE_BATCH_WINDOW: Duration = Duration::from_millis(1);
 const BUTTON_CORNER_RADIUS: u32 = 1;
 // Long enough not to cut off intentional holds (push-to-talk, hold actions). A lost
@@ -45,6 +47,7 @@ const LARGE_BATCH_WRITE_DELAY: Duration = Duration::from_millis(1);
 const LARGE_BATCH_THRESHOLD: usize = 5;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(8);
 const USB_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_BRIGHTNESS: u8 = 50;
 // A device can be temporarily unavailable while the host starts (another process
 // still holds it, USB enumeration is late, ...), so keep retrying.
 const INIT_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -56,10 +59,23 @@ static DEVICE_RENDERERS: LazyLock<Mutex<HashMap<String, Arc<DeviceRenderHandle>>
 /// mirajazz locks the HID writer per report, so other commands (keepalive, brightness)
 /// could land in the middle of a multi-report image upload and corrupt the key. Every
 /// write to a registered device takes this per-device lock.
-static DEVICE_IO_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+static DEVICE_IO_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<DeviceIo>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-async fn device_io_lock(device_id: &str) -> Arc<Mutex<()>> {
+struct DeviceIo {
+    /// Last requested brightness, restored when the system wakes up
+    brightness: u8,
+}
+
+impl Default for DeviceIo {
+    fn default() -> Self {
+        Self {
+            brightness: DEFAULT_BRIGHTNESS,
+        }
+    }
+}
+
+async fn device_io_lock(device_id: &str) -> Arc<Mutex<DeviceIo>> {
     DEVICE_IO_LOCKS
         .lock()
         .await
@@ -79,6 +95,8 @@ enum RenderCommand {
         position: u8,
     },
     ClearAll,
+    /// Sends every key again, whatever the device is believed to show
+    Redraw,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +112,29 @@ struct DeviceRenderHandle {
     shutdown_token: CancellationToken,
 }
 
-type RenderBatch = [Option<BatchedRenderOp>; KEY_COUNT];
+#[derive(Default)]
+struct RenderBatch {
+    ops: [Option<BatchedRenderOp>; KEY_COUNT],
+    clear_all: bool,
+    redraw: bool,
+}
+
+/// Image a key is currently showing
+#[derive(Clone)]
+struct ShownImage {
+    hash: u64,
+    data: Arc<Vec<u8>>,
+}
+
+/// What has to be sent to a key
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyUpdate {
+    Keep,
+    Blank,
+    /// Send the image the key already had
+    Resend,
+    Draw,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ConvertedImageCacheKey {
@@ -114,7 +154,7 @@ async fn init_device(candidate: &CandidateDevice) -> Result<Device, MirajazzErro
 
     if candidate.kind.supports_brightness() {
         log::info!("Setting brightness...");
-        if let Err(e) = device.set_brightness(50).await {
+        if let Err(e) = device.set_brightness(DEFAULT_BRIGHTNESS).await {
             log::warn!(
                 "Failed to set brightness (this may be normal for this device): {}",
                 e
@@ -125,8 +165,7 @@ async fn init_device(candidate: &CandidateDevice) -> Result<Device, MirajazzErro
     }
 
     log::info!("Clearing all button images...");
-    if let Err(e) = clear_all_button_images_for_kind(&device, &candidate.id, &candidate.kind).await
-    {
+    if let Err(e) = clear_screen_for_kind(&device, &candidate.id, &candidate.kind).await {
         log::warn!(
             "Failed to clear all button images during init for device {}: {}",
             candidate.id,
@@ -134,16 +173,6 @@ async fn init_device(candidate: &CandidateDevice) -> Result<Device, MirajazzErro
         );
     } else {
         log::info!("Button images cleared successfully");
-    }
-
-    log::info!("Flushing device...");
-    if let Err(e) = device.flush().await {
-        log::warn!(
-            "Failed to flush device (this may be normal for this device): {}",
-            e
-        );
-    } else {
-        log::info!("Device flushed successfully");
     }
 
     Ok(device)
@@ -296,7 +325,8 @@ pub async fn set_brightness(
     brightness: u8,
 ) -> Result<(), MirajazzError> {
     let io_lock = device_io_lock(device_id).await;
-    let _io = io_lock.lock().await;
+    let mut io = io_lock.lock().await;
+    io.brightness = brightness;
     device.set_brightness(brightness).await
 }
 
@@ -653,23 +683,80 @@ fn blank_button_image(width: u32, height: u32) -> DynamicImage {
     DynamicImage::ImageRgb8(blank)
 }
 
-async fn queue_button_image_data(
-    device: &Device,
-    position: u8,
-    image_data: &[u8],
+async fn with_write_timeout(
+    what: &str,
+    write: impl Future<Output = Result<(), MirajazzError>>,
 ) -> Result<(), MirajazzError> {
-    match tokio::time::timeout(
-        USB_WRITE_TIMEOUT,
-        device.write_image(opendeck_to_device(position), image_data),
-    )
-    .await
-    {
+    match tokio::time::timeout(USB_WRITE_TIMEOUT, write).await {
         Ok(result) => result,
         Err(_elapsed) => {
-            log::error!("USB write timed out at position {}", position);
+            log::error!("USB write timed out: {}", what);
             Err(MirajazzError::InvalidDeviceError)
         }
     }
+}
+
+/// Splits an image upload into HID reports: a `BAT` header followed by the image data
+fn image_reports(device_key: u8, image_data: &[u8], packet_size: usize) -> Vec<Vec<u8>> {
+    let [len_high, len_low] = (image_data.len() as u16).to_be_bytes();
+    let mut header = b"\0CRT\0\0BAT\0\0".to_vec();
+    header.extend([len_high, len_low, device_key + 1]);
+
+    let chunks = image_data.chunks(packet_size).map(|chunk| {
+        let mut report = vec![0];
+        report.extend_from_slice(chunk);
+        report
+    });
+
+    std::iter::once(header)
+        .chain(chunks)
+        .map(|mut report| {
+            report.resize(packet_size + 1, 0);
+            report
+        })
+        .collect()
+}
+
+/// Uploads an image right away. mirajazz can only queue images and send them all in a
+/// single burst on flush, which leaves no room for a pause between keys. The image only
+/// shows up after [`commit`].
+async fn upload_button_image(
+    device: &Device,
+    kind: &Kind,
+    position: u8,
+    image_data: &[u8],
+) -> Result<(), MirajazzError> {
+    with_write_timeout("button image", async {
+        for report in image_reports(
+            opendeck_to_device(position),
+            image_data,
+            kind.packet_size(),
+        ) {
+            device.write_data(&report).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Makes the device show everything sent so far (`STP`)
+async fn commit(device: &Device) -> Result<(), MirajazzError> {
+    with_write_timeout("commit", async {
+        device
+            .write_extended_data(&mut b"\0CRT\0\0STP".to_vec())
+            .await
+    })
+    .await
+}
+
+/// Turns the display on (`DIS`). mirajazz only does it once per connection.
+async fn turn_display_on(device: &Device) -> Result<(), MirajazzError> {
+    with_write_timeout("display on", async {
+        device
+            .write_extended_data(&mut b"\0CRT\0\0DIS".to_vec())
+            .await
+    })
+    .await
 }
 
 fn resolve_device_kind(device: &Device, device_id: &str) -> Result<Kind, MirajazzError> {
@@ -829,60 +916,97 @@ fn convert_image_with_format_sync(
         .map_err(MirajazzError::ImageError)
 }
 
-fn should_apply_image(last_image_hash: Option<u64>, image_hash: u64) -> bool {
-    last_image_hash != Some(image_hash)
-}
-
-fn should_apply_clear(last_image_hash: Option<u64>) -> bool {
-    last_image_hash.is_some()
-}
-
-fn empty_render_batch() -> RenderBatch {
-    array::from_fn(|_| None)
-}
-
-fn follow_up_batch_window(command: &RenderCommand) -> Option<Duration> {
-    match command {
-        RenderCommand::ClearAll => Some(CLEAR_ALL_BATCH_WINDOW),
-        RenderCommand::SetImage { .. } => Some(IMAGE_BATCH_WINDOW),
-        RenderCommand::ClearButton { .. } => None,
+/// Decides what to do with a key, given the queued operation and what it shows now
+fn plan_key_update(
+    op: Option<&BatchedRenderOp>,
+    shown_hash: Option<u64>,
+    clear_all: bool,
+    redraw: bool,
+) -> KeyUpdate {
+    match op {
+        Some(BatchedRenderOp::Image { image_hash, .. }) => {
+            if shown_hash != Some(*image_hash) {
+                KeyUpdate::Draw
+            } else if redraw {
+                KeyUpdate::Resend
+            } else {
+                KeyUpdate::Keep
+            }
+        }
+        None if !clear_all => match shown_hash {
+            _ if !redraw => KeyUpdate::Keep,
+            Some(_) => KeyUpdate::Resend,
+            None => KeyUpdate::Blank,
+        },
+        // Cleared, either on its own or along with the whole screen
+        _ if redraw || shown_hash.is_some() => KeyUpdate::Blank,
+        _ => KeyUpdate::Keep,
     }
 }
 
-fn batch_contains_image_updates(batch: &RenderBatch) -> bool {
-    batch
-        .iter()
-        .any(|op| matches!(op, Some(BatchedRenderOp::Image { .. })))
-}
+impl RenderBatch {
+    fn has_images(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, Some(BatchedRenderOp::Image { .. })))
+    }
 
-fn apply_render_command_to_batch(
-    batch: &mut RenderBatch,
-    clear_all: &mut bool,
-    command: RenderCommand,
-) -> Result<(), MirajazzError> {
-    match command {
-        RenderCommand::SetImage {
-            position,
-            image_hash,
-            payload,
-        } => {
-            let index = validate_button_position(position)?;
-            batch[index] = Some(BatchedRenderOp::Image {
+    fn apply(&mut self, command: RenderCommand) {
+        match command {
+            RenderCommand::SetImage {
+                position,
                 image_hash,
                 payload,
-            });
-        }
-        RenderCommand::ClearButton { position } => {
-            let index = validate_button_position(position)?;
-            batch[index] = Some(BatchedRenderOp::Clear);
-        }
-        RenderCommand::ClearAll => {
-            *clear_all = true;
-            batch.fill(None);
+            } => self.set(
+                position,
+                BatchedRenderOp::Image {
+                    image_hash,
+                    payload,
+                },
+            ),
+            RenderCommand::ClearButton { position } => self.set(position, BatchedRenderOp::Clear),
+            RenderCommand::ClearAll => {
+                self.clear_all = true;
+                self.ops.fill(None);
+            }
+            RenderCommand::Redraw => self.redraw = true,
         }
     }
 
-    Ok(())
+    fn set(&mut self, position: u8, op: BatchedRenderOp) {
+        // Out-of-range positions are logged by the validation
+        if let Ok(index) = validate_button_position(position) {
+            self.ops[index] = Some(op);
+        }
+    }
+}
+
+/// Waits for the keys of a new page: until all of them are in, they stop coming, or
+/// `PAGE_SWITCH_TIMEOUT` passes.
+async fn collect_page(
+    command_rx: &mut mpsc::UnboundedReceiver<RenderCommand>,
+    batch: &mut RenderBatch,
+) {
+    let mut deadline = Instant::now() + PAGE_SWITCH_TIMEOUT;
+
+    while batch.ops.iter().any(Option::is_none) {
+        let wait_until = if batch.ops.iter().any(Option::is_some) {
+            deadline.min(Instant::now() + PAGE_SWITCH_QUIET)
+        } else {
+            deadline
+        };
+
+        match tokio::time::timeout_at(wait_until.into(), command_rx.recv()).await {
+            Ok(Some(command)) => {
+                if command == RenderCommand::ClearAll {
+                    // Yet another page, start over
+                    deadline = Instant::now() + PAGE_SWITCH_TIMEOUT;
+                }
+                batch.apply(command);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
 }
 
 async fn build_render_assets(
@@ -903,34 +1027,40 @@ async fn build_render_assets(
     Ok((button_formats, black_frames))
 }
 
-async fn clear_all_button_images_with_assets(
+async fn clear_screen(
     device: &Device,
     device_id: &str,
+    kind: &Kind,
     black_frames: &[Arc<Vec<u8>>],
 ) -> Result<(), MirajazzError> {
-    if let Err(err) = device.clear_all_button_images().await {
-        log::warn!(
-            "Failed to clear all button images natively for device {}, falling back to per-key black frames: {}",
-            device_id,
-            err
-        );
+    match device.clear_all_button_images().await {
+        // mirajazz only commits the clear on protocol v2 and newer, and its flush sends
+        // nothing without queued images, so v1 could keep showing the old icons.
+        Ok(()) if kind.protocol_version() >= 2 => return Ok(()),
+        Ok(()) => {}
+        Err(err) => {
+            log::warn!(
+                "Failed to clear all button images natively for device {}, falling back to per-key black frames: {}",
+                device_id,
+                err
+            );
 
-        for position in 0..KEY_COUNT as u8 {
-            let index = position as usize;
-            queue_button_image_data(device, position, black_frames[index].as_slice()).await?;
+            for (position, frame) in black_frames.iter().enumerate() {
+                upload_button_image(device, kind, position as u8, frame).await?;
+            }
         }
     }
 
-    Ok(())
+    commit(device).await
 }
 
-async fn clear_all_button_images_for_kind(
+async fn clear_screen_for_kind(
     device: &Device,
     device_id: &str,
     kind: &Kind,
 ) -> Result<(), MirajazzError> {
     let (_, black_frames) = build_render_assets(kind).await?;
-    clear_all_button_images_with_assets(device, device_id, &black_frames).await
+    clear_screen(device, device_id, kind, &black_frames).await
 }
 
 async fn remove_renderer_handle(device_id: &str, handle: &Arc<DeviceRenderHandle>) {
@@ -993,173 +1123,139 @@ async fn enqueue_render_command(
 async fn process_render_batch(
     device: &Device,
     device_id: &str,
+    kind: &Kind,
     button_formats: &[ImageFormat],
     black_frames: &[Arc<Vec<u8>>],
     converted_image_cache: &mut LruCache<ConvertedImageCacheKey, Arc<Vec<u8>>>,
-    last_image_hashes: &mut [Option<u64>; KEY_COUNT],
-    clear_all: bool,
+    shown: &mut [Option<ShownImage>; KEY_COUNT],
     batch: RenderBatch,
 ) -> Result<(), MirajazzError> {
     let io_lock = device_io_lock(device_id).await;
-    let mut writes_to_device = 0usize;
-    let queued_ops = batch.iter().filter(|op| op.is_some()).count();
 
-    if clear_all {
-        if batch_contains_image_updates(&batch) {
-            for index in 0..KEY_COUNT {
-                if batch[index].is_some() || !should_apply_clear(last_image_hashes[index]) {
-                    continue;
-                }
-
-                queue_button_image_data(device, index as u8, black_frames[index].as_slice())
-                    .await?;
-                last_image_hashes[index] = None;
-                writes_to_device += 1;
-                tokio::task::yield_now().await;
-            }
-        } else {
-            let _io = io_lock.lock().await;
-            clear_all_button_images_with_assets(device, device_id, black_frames).await?;
-            last_image_hashes.fill(None);
-            writes_to_device += 1;
-        }
+    if batch.clear_all && !batch.has_images() && !batch.redraw {
+        let _io = io_lock.lock().await;
+        clear_screen(device, device_id, kind, black_frames).await?;
+        shown.fill(None);
+        return Ok(());
     }
 
-    // Phase 1: Collect all image decode/convert tasks and resolve cache hits.
+    let RenderBatch {
+        ops,
+        clear_all,
+        redraw,
+    } = batch;
+
+    // Phase 1: Work out what to send to each key (`None` blanks it), resolving cache hits.
     // Cache misses are launched in parallel so all CPU work overlaps.
-    struct PendingImage {
-        index: usize,
-        image_hash: u64,
-        image_data: Arc<Vec<u8>>,
-    }
-
-    let mut pending_clears: Vec<usize> = Vec::new();
-    let mut resolved_images: Vec<PendingImage> = Vec::new();
-    let mut decode_tasks: tokio::task::JoinSet<Result<PendingImage, (usize, MirajazzError)>> =
+    let mut uploads: Vec<(usize, Option<ShownImage>)> = Vec::new();
+    let mut decode_tasks: tokio::task::JoinSet<(usize, Result<ShownImage, MirajazzError>)> =
         tokio::task::JoinSet::new();
 
-    for (index, op) in batch.into_iter().enumerate() {
-        match op {
-            Some(BatchedRenderOp::Clear) => {
-                if should_apply_clear(last_image_hashes[index]) {
-                    pending_clears.push(index);
-                }
-            }
-            Some(BatchedRenderOp::Image {
-                image_hash,
-                payload,
-            }) => {
-                if !should_apply_image(last_image_hashes[index], image_hash) {
-                    continue;
-                }
+    for (index, op) in ops.into_iter().enumerate() {
+        let shown_hash = shown[index].as_ref().map(|image| image.hash);
 
+        match plan_key_update(op.as_ref(), shown_hash, clear_all, redraw) {
+            KeyUpdate::Keep => {}
+            KeyUpdate::Blank => uploads.push((index, None)),
+            KeyUpdate::Resend => uploads.push((index, shown[index].clone())),
+            KeyUpdate::Draw => {
+                let Some(BatchedRenderOp::Image {
+                    image_hash,
+                    payload,
+                }) = op
+                else {
+                    continue;
+                };
                 let format = button_formats[index];
                 let cache_key = converted_image_cache_key(image_hash, format);
 
                 if let Some(cached) = converted_image_cache.get(&cache_key) {
                     // Cache hit — resolve immediately
-                    resolved_images.push(PendingImage {
-                        index,
-                        image_hash,
-                        image_data: cached.clone(),
-                    });
+                    let image = ShownImage {
+                        hash: image_hash,
+                        data: cached.clone(),
+                    };
+                    uploads.push((index, Some(image)));
                 } else {
                     // Cache miss — launch decode+convert in parallel
                     let dev_id = device_id.to_string();
                     decode_tasks.spawn(async move {
-                        let data = decode_and_convert_button_image(
-                            &dev_id,
-                            index as u8,
-                            format,
-                            payload,
-                        )
-                        .await
-                        .map_err(|e| (index, e))?;
-                        Ok(PendingImage {
-                            index,
-                            image_hash,
-                            image_data: Arc::new(data),
-                        })
+                        let result =
+                            decode_and_convert_button_image(&dev_id, index as u8, format, payload)
+                                .await
+                                .map(|data| ShownImage {
+                                    hash: image_hash,
+                                    data: Arc::new(data),
+                                });
+                        (index, result)
                     });
                 }
             }
-            None => {}
         }
     }
 
     // Wait for all parallel decode tasks to complete
     while let Some(result) = decode_tasks.join_next().await {
         match result {
-            Ok(Ok(pending)) => {
+            Ok((index, Ok(image))) => {
                 // Insert into cache (LRU evicts the oldest entry automatically when full)
-                let format = button_formats[pending.index];
-                let cache_key = converted_image_cache_key(pending.image_hash, format);
-                converted_image_cache.put(cache_key, pending.image_data.clone());
-                resolved_images.push(pending);
+                let cache_key = converted_image_cache_key(image.hash, button_formats[index]);
+                converted_image_cache.put(cache_key, image.data.clone());
+                uploads.push((index, Some(image)));
             }
-            Ok(Err((_, MirajazzError::BadData | MirajazzError::ImageError(_)))) => {
-                // Non-fatal image error, skip this button
+            Ok((index, Err(MirajazzError::BadData | MirajazzError::ImageError(_)))) => {
+                // Non-fatal image error, skip this button. After a page switch or a wake
+                // up the key can't keep what it had, so blank it.
+                if clear_all || redraw {
+                    uploads.push((index, None));
+                }
             }
-            Ok(Err((_, err))) => return Err(err),
+            Ok((_, Err(err))) => return Err(err),
             Err(join_err) => {
                 log::error!("Image decode task panic: {}", join_err);
             }
         }
     }
 
-    // Sort resolved images by index for deterministic device write order
-    resolved_images.sort_by_key(|p| p.index);
-
-    let total_pending_writes = pending_clears.len() + resolved_images.len();
-    let is_large_batch = total_pending_writes > LARGE_BATCH_THRESHOLD;
-
-    // Phase 2: Write to device sequentially (required by USB/HID protocol)
-    // For large batches, add a small delay between writes to avoid starving
-    // the HID input reader and losing button reports.
-    for index in pending_clears {
-        queue_button_image_data(device, index as u8, black_frames[index].as_slice()).await?;
-        last_image_hashes[index] = None;
-        writes_to_device += 1;
-        if is_large_batch {
-            tokio::time::sleep(LARGE_BATCH_WRITE_DELAY).await;
-        } else {
-            tokio::task::yield_now().await;
-        }
+    if uploads.is_empty() {
+        return Ok(());
     }
 
-    for pending in resolved_images {
-        queue_button_image_data(device, pending.index as u8, pending.image_data.as_slice())
-            .await?;
-        last_image_hashes[pending.index] = Some(pending.image_hash);
-        writes_to_device += 1;
-        if is_large_batch {
-            tokio::time::sleep(LARGE_BATCH_WRITE_DELAY).await;
-        } else {
-            tokio::task::yield_now().await;
-        }
-    }
+    // Deterministic device write order
+    uploads.sort_by_key(|(index, _)| *index);
 
     log::debug!(
-        "Processed render batch: device_id={}, clear_all={}, queued_ops={}, writes={}",
+        "Processing render batch: device_id={}, clear_all={}, redraw={}, uploads={}",
         device_id,
         clear_all,
-        queued_ops,
-        writes_to_device
+        redraw,
+        uploads.len()
     );
 
-    if writes_to_device > 0 {
-        // Queued images are only sent to the device here.
-        let _io = io_lock.lock().await;
-        match tokio::time::timeout(USB_WRITE_TIMEOUT, device.flush()).await {
-            Ok(result) => result?,
-            Err(_elapsed) => {
-                log::error!("USB flush timed out for device {}", device_id);
-                return Err(MirajazzError::InvalidDeviceError);
-            }
+    // Phase 2: Write to device sequentially (required by USB/HID protocol)
+    // For large batches, add a small delay between writes: the firmware drops button
+    // reports when it gets images without a break.
+    let is_large_batch = uploads.len() > LARGE_BATCH_THRESHOLD;
+    let io = io_lock.lock().await;
+
+    if redraw {
+        turn_display_on(device).await?;
+        with_write_timeout("brightness", device.set_brightness(io.brightness)).await?;
+    }
+
+    for (index, image) in uploads {
+        let data = image
+            .as_ref()
+            .map_or(&black_frames[index], |image| &image.data);
+        upload_button_image(device, kind, index as u8, data).await?;
+        shown[index] = image;
+
+        if is_large_batch {
+            tokio::time::sleep(LARGE_BATCH_WRITE_DELAY).await;
         }
     }
 
-    Ok(())
+    commit(device).await
 }
 
 async fn render_worker(
@@ -1178,7 +1274,7 @@ async fn render_worker(
     };
     let mut converted_image_cache =
         LruCache::new(NonZeroUsize::new(IMAGE_CACHE_LIMIT).expect("cache limit must be non-zero"));
-    let mut last_image_hashes = [None; KEY_COUNT];
+    let mut shown: [Option<ShownImage>; KEY_COUNT] = Default::default();
 
     loop {
         let recv = tokio::select! {
@@ -1190,33 +1286,25 @@ async fn render_worker(
             break;
         };
 
-        let mut batch = empty_render_batch();
-        let mut clear_all = false;
+        let mut batch = RenderBatch::default();
 
-        if let Some(window) = follow_up_batch_window(&command) {
-            // Page switches may arrive either as `ClearAll + SetImage...` or as a burst of
-            // `SetImage` updates only. A short idle window lets us collapse both patterns into
-            // a single flush.
+        if matches!(command, RenderCommand::SetImage { .. }) {
+            // Images usually come in bursts. A short window collapses them into one batch.
             tokio::select! {
-                _ = tokio::time::sleep(window) => {},
+                _ = tokio::time::sleep(IMAGE_BATCH_WINDOW) => {},
                 _ = handle.shutdown_token.cancelled() => break,
             }
         }
 
-        if let Err(err) = apply_render_command_to_batch(&mut batch, &mut clear_all, command) {
-            if !handle_error(&device_id, err).await {
-                break;
-            }
-            continue;
+        batch.apply(command);
+        while let Ok(command) = command_rx.try_recv() {
+            batch.apply(command);
         }
 
-        while let Ok(command) = command_rx.try_recv() {
-            #[allow(clippy::collapsible_if)]
-            if let Err(err) = apply_render_command_to_batch(&mut batch, &mut clear_all, command) {
-                if !handle_error(&device_id, err).await {
-                    remove_renderer_handle(&device_id, &handle).await;
-                    return;
-                }
+        if batch.clear_all {
+            tokio::select! {
+                _ = collect_page(&mut command_rx, &mut batch) => {},
+                _ = handle.shutdown_token.cancelled() => break,
             }
         }
 
@@ -1224,22 +1312,14 @@ async fn render_worker(
             break;
         };
 
-        log::debug!(
-            "Rendering batch: device_id={}, clear_all={}, ops={}, image_updates={}",
-            device_id,
-            clear_all,
-            batch.iter().filter(|op| op.is_some()).count(),
-            batch_contains_image_updates(&batch)
-        );
-
         let result = process_render_batch(
             device.as_ref(),
             &device_id,
+            &kind,
             &button_formats,
             &black_frames,
             &mut converted_image_cache,
-            &mut last_image_hashes,
-            clear_all,
+            &mut shown,
             batch,
         )
         .await;
@@ -1256,6 +1336,12 @@ async fn render_worker(
     }
 
     remove_renderer_handle(&device_id, &handle).await;
+}
+
+/// Restores the display after the system wakes up: the device may have lost its images
+/// without disconnecting, and unchanged images are otherwise never sent again.
+pub async fn redraw(device: &Device, device_id: &str) -> Result<(), MirajazzError> {
+    enqueue_render_command(device, device_id, RenderCommand::Redraw).await
 }
 
 /// Handles different combinations of "set image" event, including clearing the specific buttons and whole device
@@ -1292,7 +1378,10 @@ pub async fn handle_set_image(device: &Device, evt: SetImageEvent) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
     use image::{DynamicImage, GenericImageView, ImageBuffer, Rgb};
     use mirajazz::types::{ImageMirroring, ImageMode, ImageRotation};
@@ -1305,10 +1394,9 @@ mod tests {
     use super::{
         DEVICE_RENDERERS, DeviceRenderHandle, render_worker,
         shutdown_renderers,
-        BatchedRenderOp, BUTTON_CORNER_RADIUS, CLEAR_ALL_BATCH_WINDOW, IMAGE_BATCH_WINDOW,
-        RenderCommand, apply_render_command_to_batch, apply_rounded_corners, batch_contains_image_updates,
-        build_render_assets, converted_image_cache_key, empty_render_batch,
-        follow_up_batch_window, normalize_button_image, should_apply_clear, should_apply_image,
+        BatchedRenderOp, BUTTON_CORNER_RADIUS, KeyUpdate, PAGE_SWITCH_QUIET, PAGE_SWITCH_TIMEOUT,
+        RenderBatch, RenderCommand, apply_rounded_corners, build_render_assets, collect_page,
+        converted_image_cache_key, image_reports, normalize_button_image, plan_key_update,
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1337,126 +1425,165 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn duplicate_applied_image_is_skipped() {
-        assert!(!should_apply_image(Some(42), 42));
+    fn set_image(position: u8, image_hash: u64) -> RenderCommand {
+        RenderCommand::SetImage {
+            position,
+            image_hash,
+            payload: "a".into(),
+        }
+    }
+
+    fn image_op(image_hash: u64) -> BatchedRenderOp {
+        BatchedRenderOp::Image {
+            image_hash,
+            payload: "a".into(),
+        }
     }
 
     #[test]
-    fn newer_image_is_applied() {
-        assert!(should_apply_image(Some(11), 33));
+    fn only_changed_keys_are_sent() {
+        let plan = |op: Option<BatchedRenderOp>, shown| {
+            plan_key_update(op.as_ref(), shown, false, false)
+        };
+
+        assert_eq!(plan(Some(image_op(42)), Some(42)), KeyUpdate::Keep);
+        assert_eq!(plan(Some(image_op(33)), Some(11)), KeyUpdate::Draw);
+        assert_eq!(plan(Some(image_op(33)), None), KeyUpdate::Draw);
+        assert_eq!(plan(Some(BatchedRenderOp::Clear), None), KeyUpdate::Keep);
+        assert_eq!(plan(Some(BatchedRenderOp::Clear), Some(7)), KeyUpdate::Blank);
+        assert_eq!(plan(None, Some(7)), KeyUpdate::Keep);
     }
 
     #[test]
-    fn clear_is_skipped_when_button_is_already_empty() {
-        assert!(!should_apply_clear(None));
+    fn page_switch_blanks_only_leftover_keys() {
+        let plan = |op: Option<BatchedRenderOp>, shown| {
+            plan_key_update(op.as_ref(), shown, true, false)
+        };
+
+        assert_eq!(plan(Some(image_op(42)), Some(42)), KeyUpdate::Keep);
+        assert_eq!(plan(None, Some(7)), KeyUpdate::Blank);
+        assert_eq!(plan(None, None), KeyUpdate::Keep);
     }
 
     #[test]
-    fn clear_is_applied_when_button_has_content() {
-        assert!(should_apply_clear(Some(7)));
+    fn redraw_sends_every_key() {
+        let plan = |op: Option<BatchedRenderOp>, shown, clear_all| {
+            plan_key_update(op.as_ref(), shown, clear_all, true)
+        };
+
+        assert_eq!(plan(None, Some(7), false), KeyUpdate::Resend);
+        assert_eq!(plan(None, None, false), KeyUpdate::Blank);
+        assert_eq!(plan(Some(image_op(7)), Some(7), false), KeyUpdate::Resend);
+        assert_eq!(plan(Some(image_op(8)), Some(7), false), KeyUpdate::Draw);
+        assert_eq!(plan(None, Some(7), true), KeyUpdate::Blank);
     }
 
     #[test]
     fn latest_command_wins_for_same_button() {
-        let mut batch = empty_render_batch();
-        let mut clear_all = false;
+        let mut batch = RenderBatch::default();
+        batch.apply(set_image(2, 10));
+        batch.apply(RenderCommand::ClearButton { position: 2 });
 
-        apply_render_command_to_batch(
-            &mut batch,
-            &mut clear_all,
-            RenderCommand::SetImage {
-                position: 2,
-                image_hash: 10,
-                payload: "a".into(),
-            },
-        )
-        .unwrap();
-        apply_render_command_to_batch(
-            &mut batch,
-            &mut clear_all,
-            RenderCommand::ClearButton { position: 2 },
-        )
-        .unwrap();
-
-        assert!(!clear_all);
-        assert_eq!(batch[2], Some(BatchedRenderOp::Clear));
+        assert!(!batch.clear_all);
+        assert_eq!(batch.ops[2], Some(BatchedRenderOp::Clear));
     }
 
     #[test]
-    fn clear_all_discards_previous_button_batch() {
-        let mut batch = empty_render_batch();
-        let mut clear_all = false;
+    fn clear_all_only_discards_earlier_updates() {
+        let mut batch = RenderBatch::default();
+        batch.apply(set_image(1, 10));
+        batch.apply(RenderCommand::ClearAll);
+        batch.apply(set_image(4, 99));
 
-        apply_render_command_to_batch(
-            &mut batch,
-            &mut clear_all,
-            RenderCommand::SetImage {
-                position: 1,
-                image_hash: 10,
-                payload: "a".into(),
-            },
-        )
-        .unwrap();
-        apply_render_command_to_batch(&mut batch, &mut clear_all, RenderCommand::ClearAll).unwrap();
-
-        assert!(clear_all);
-        assert!(batch.iter().all(Option::is_none));
+        assert!(batch.clear_all);
+        assert_eq!(batch.ops[1], None);
+        assert_eq!(batch.ops[4], Some(image_op(99)));
     }
 
     #[test]
-    fn updates_after_clear_all_are_preserved() {
-        let mut batch = empty_render_batch();
-        let mut clear_all = false;
+    fn out_of_range_button_is_ignored() {
+        let mut batch = RenderBatch::default();
+        batch.apply(set_image(KEY_COUNT as u8, 10));
 
-        apply_render_command_to_batch(&mut batch, &mut clear_all, RenderCommand::ClearAll).unwrap();
-        apply_render_command_to_batch(
-            &mut batch,
-            &mut clear_all,
-            RenderCommand::SetImage {
-                position: 4,
-                image_hash: 99,
-                payload: "b".into(),
-            },
-        )
-        .unwrap();
-
-        assert!(clear_all);
-        assert_eq!(
-            batch[4],
-            Some(BatchedRenderOp::Image {
-                image_hash: 99,
-                payload: "b".into(),
-            })
-        );
+        assert!(batch.ops.iter().all(Option::is_none));
     }
 
     #[test]
-    fn clear_all_waits_for_follow_up_batch() {
-        assert_eq!(
-            follow_up_batch_window(&RenderCommand::ClearAll),
-            Some(CLEAR_ALL_BATCH_WINDOW)
-        );
+    fn clear_only_batch_keeps_native_clear_path_available() {
+        let mut batch = RenderBatch::default();
+        batch.apply(RenderCommand::ClearAll);
+        batch.apply(RenderCommand::ClearButton { position: 3 });
+        assert!(!batch.has_images());
+
+        batch.apply(set_image(3, 55));
+        assert!(batch.has_images());
+    }
+
+    #[tokio::test]
+    async fn page_is_ready_as_soon_as_all_keys_arrive() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for position in 0..KEY_COUNT as u8 {
+            tx.send(set_image(position, 1)).unwrap();
+        }
+        let mut batch = RenderBatch::default();
+        batch.apply(RenderCommand::ClearAll);
+
+        let started = Instant::now();
+        collect_page(&mut rx, &mut batch).await;
+
+        assert!(started.elapsed() < PAGE_SWITCH_QUIET);
+        assert!(batch.ops.iter().all(Option::is_some));
+    }
+
+    #[tokio::test]
+    async fn page_waits_for_keys_rendered_after_the_clear() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            // OpenDeck sends each image at least 10ms after clearing the screen
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tx.send(set_image(0, 1)).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tx.send(set_image(1, 2)).unwrap();
+            tx.closed().await;
+        });
+        let mut batch = RenderBatch::default();
+        batch.apply(RenderCommand::ClearAll);
+
+        collect_page(&mut rx, &mut batch).await;
+
+        assert_eq!(batch.ops[0], Some(image_op(1)));
+        assert_eq!(batch.ops[1], Some(image_op(2)));
+    }
+
+    #[tokio::test]
+    async fn empty_page_stops_waiting_at_the_timeout() {
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let mut batch = RenderBatch::default();
+        batch.apply(RenderCommand::ClearAll);
+
+        let started = Instant::now();
+        collect_page(&mut rx, &mut batch).await;
+
+        assert!(started.elapsed() >= PAGE_SWITCH_TIMEOUT);
+        assert!(!batch.has_images());
     }
 
     #[test]
-    fn regular_image_update_waits_for_follow_up_batch() {
-        assert_eq!(
-            follow_up_batch_window(&RenderCommand::SetImage {
-                position: 0,
-                image_hash: 1,
-                payload: "a".into(),
-            }),
-            Some(IMAGE_BATCH_WINDOW)
-        );
-    }
+    fn image_upload_is_split_into_padded_reports() {
+        for packet_size in [512, 1024] {
+            let data = vec![7u8; packet_size + 1];
+            let reports = image_reports(4, &data, packet_size);
 
-    #[test]
-    fn clear_button_does_not_wait_for_follow_up_batch() {
-        assert_eq!(
-            follow_up_batch_window(&RenderCommand::ClearButton { position: 0 }),
-            Option::<Duration>::None
-        );
+            assert_eq!(reports.len(), 3);
+            assert!(reports.iter().all(|report| report.len() == packet_size + 1));
+
+            let [high, low] = (data.len() as u16).to_be_bytes();
+            assert_eq!(&reports[0][..11], b"\0CRT\0\0BAT\0\0");
+            assert_eq!(&reports[0][11..15], &[high, low, 5, 0]);
+            assert_eq!(reports[1][0], 0);
+            assert!(reports[1][1..].iter().all(|byte| *byte == 7));
+            assert_eq!(&reports[2][..3], &[0, 7, 0]);
+        }
     }
 
     #[test]
@@ -1522,43 +1649,5 @@ mod tests {
         assert_eq!(formats.len(), KEY_COUNT);
         assert_eq!(black_frames.len(), KEY_COUNT);
         assert!(black_frames.iter().all(|payload| !payload.is_empty()));
-    }
-
-    #[test]
-    fn clear_all_batch_with_images_avoids_native_clear_path() {
-        let mut batch = empty_render_batch();
-        let mut clear_all = false;
-
-        apply_render_command_to_batch(&mut batch, &mut clear_all, RenderCommand::ClearAll).unwrap();
-        apply_render_command_to_batch(
-            &mut batch,
-            &mut clear_all,
-            RenderCommand::SetImage {
-                position: 3,
-                image_hash: 55,
-                payload: "x".into(),
-            },
-        )
-        .unwrap();
-
-        assert!(clear_all);
-        assert!(batch_contains_image_updates(&batch));
-    }
-
-    #[test]
-    fn clear_only_batch_keeps_native_clear_path_available() {
-        let mut batch = empty_render_batch();
-        let mut clear_all = false;
-
-        apply_render_command_to_batch(&mut batch, &mut clear_all, RenderCommand::ClearAll).unwrap();
-        apply_render_command_to_batch(
-            &mut batch,
-            &mut clear_all,
-            RenderCommand::ClearButton { position: 3 },
-        )
-        .unwrap();
-
-        assert!(clear_all);
-        assert!(!batch_contains_image_updates(&batch));
     }
 }

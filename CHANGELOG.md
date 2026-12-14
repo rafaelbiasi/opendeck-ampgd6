@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### 🐛 Bug Fixes
+
+- *(device)* Commit the screen clear on the 0007 revision, which could keep old icons after switching to an empty profile (reported by tinyplayerss)
+- *(device)* Redraw every key and restore the brightness when the system wakes up (based on 4ndv/opendeck-akp153)
+- *(device)* Really pause between image uploads, so the firmware doesn't drop button presses while drawing (based on tboneishh/opendeck-ampgd6)
+- *(renderer)* Wait for the whole page on a profile switch instead of blanking the screen first (based on tboneishh/opendeck-ampgd6 and 4ndv/opendeck-akp153#55)
+
 ## [0.2.5] - 2026-12-14
 
 ### 🐛 Bug Fixes
