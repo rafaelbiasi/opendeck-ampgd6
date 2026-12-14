@@ -39,11 +39,17 @@ const IMAGE_CACHE_LIMIT: usize = 64;
 const PAGE_SWITCH_TIMEOUT: Duration = Duration::from_millis(300);
 const PAGE_SWITCH_QUIET: Duration = Duration::from_millis(100);
 const IMAGE_BATCH_WINDOW: Duration = Duration::from_millis(1);
-const BUTTON_CORNER_RADIUS: u32 = 1;
 // Long enough not to cut off intentional holds (push-to-talk, hold actions). A lost
 // release is also recovered as soon as the same key is pressed again.
 const STUCK_BUTTON_TIMEOUT: Duration = Duration::from_secs(60);
 const HID_READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// The D6 stops reporting its keys when it gets too many images, no matter for how many
+/// keys: around 17 per second did it, while 7 were fine. So it rests after each draw.
+const REST_PER_IMAGE: Duration = Duration::from_millis(120);
+/// Only page switches and the like send enough images at once to get here
+const MAX_REST: Duration = Duration::from_millis(400);
+/// Keys that change again this soon are animated, and take turns
+const ANIMATED_WITHIN: Duration = Duration::from_secs(2);
 const LARGE_BATCH_WRITE_DELAY: Duration = Duration::from_millis(1);
 const LARGE_BATCH_THRESHOLD: usize = 5;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(8);
@@ -103,6 +109,7 @@ enum RenderCommand {
     },
     /// Sends every key again, whatever the device is believed to show
     Redraw,
+    SetBrightness(u8),
     /// Turns the display off. [`sleep`] keeps it that way until a key is pressed.
     Sleep,
 }
@@ -129,6 +136,7 @@ struct RenderBatch {
     await_page: bool,
     redraw: bool,
     sleep: bool,
+    brightness: Option<u8>,
 }
 
 /// An image in the format of the device
@@ -237,54 +245,24 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
         retry_delay = (retry_delay * 2).min(MAX_INIT_RETRY_DELAY);
     };
 
-    log::info!("Registering device {}", candidate.id);
-    let mut registered = false;
-    if let Some(outbound) = OUTBOUND_EVENT_MANAGER.lock().await.as_mut() {
-        match outbound
-            .register_device(
-                candidate.id.clone(),
-                candidate.kind.human_name().to_string(),
-                ROW_COUNT as u8,
-                COL_COUNT as u8,
-                ENCODER_COUNT as u8,
-                0,
-            )
-            .await
-        {
-            Ok(()) => registered = true,
-            Err(err) => log::warn!("Failed to register device {}: {}", candidate.id, err),
-        }
-    }
-
-    if !registered {
-        log::error!(
-            "Device {} could not be registered with OpenDeck, aborting device task",
-            candidate.id
-        );
-        device.shutdown().await.ok();
-        // Release the claim on this device so the periodic rescan can try again.
-        if !token.is_cancelled() {
-            cleanup_device_state(&candidate.id).await;
-        }
-        return;
+    // What `init_device` has set. OpenDeck sends the right one after the registration.
+    {
+        let io_lock = device_io_lock(&candidate.id).await;
+        io_lock.lock().await.brightness = DEFAULT_BRIGHTNESS;
     }
 
     sleep::forget(&candidate.id);
 
+    // Before the registration: OpenDeck answers it with the images right away
     let device = Arc::new(device);
     DEVICES
         .write()
         .await
         .insert(candidate.id.clone(), device.clone());
 
-    let input_reset = Notify::new();
-
-    tokio::select! {
-        _ = device_events_task(&candidate, &input_reset) => {},
-        _ = input_watchdog::run(&device, &candidate.id, &candidate.dev, &input_reset) => {},
-        _ = keepalive_task(&device, &candidate) => {},
-        _ = token.cancelled() => {}
-    };
+    if register(&candidate, &token).await {
+        run_device(&device, &candidate, &token).await;
+    }
 
     log::info!("Shutting down device {:?}", candidate);
 
@@ -310,6 +288,51 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
     }
 
     log::info!("Device task finished for {:?}", candidate);
+}
+
+/// Registers a device with OpenDeck, unless its task was cancelled
+async fn register(candidate: &CandidateDevice, token: &CancellationToken) -> bool {
+    log::info!("Registering device {}", candidate.id);
+    let mut manager = OUTBOUND_EVENT_MANAGER.lock().await;
+
+    // A disconnected device is deregistered after the cancellation, with the same lock.
+    // Registering it later than that would leave it in OpenDeck for good.
+    if token.is_cancelled() {
+        log::info!("Device {} is gone before its registration", candidate.id);
+        return false;
+    }
+
+    let Some(outbound) = manager.as_mut() else {
+        log::error!("Not connected to OpenDeck, can't register {}", candidate.id);
+        return false;
+    };
+
+    let result = outbound
+        .register_device(
+            candidate.id.clone(),
+            candidate.kind.human_name().to_string(),
+            ROW_COUNT as u8,
+            COL_COUNT as u8,
+            ENCODER_COUNT as u8,
+            0,
+        )
+        .await;
+    if let Err(err) = &result {
+        log::error!("Failed to register device {}: {}", candidate.id, err);
+    }
+    result.is_ok()
+}
+
+/// Serves a registered device until it fails or its task is cancelled
+async fn run_device(device: &Device, candidate: &CandidateDevice, token: &CancellationToken) {
+    let input_reset = Notify::new();
+
+    tokio::select! {
+        _ = device_events_task(candidate, &input_reset) => {},
+        _ = input_watchdog::run(device, &candidate.id, &candidate.dev, &input_reset) => {},
+        _ = keepalive_task(device, candidate) => {},
+        _ = token.cancelled() => {}
+    };
 }
 
 /// Sends a periodic heartbeat so the firmware does not go to sleep. Never returns.
@@ -339,8 +362,18 @@ async fn keepalive_task(device: &Device, candidate: &CandidateDevice) {
     }
 }
 
-/// Sets brightness without interleaving with an image upload
+/// Sets the brightness. Goes through the renderer: the caller is an openaction handler,
+/// which would hold back every other event while it waits for the device.
 pub async fn set_brightness(
+    device: &Device,
+    device_id: &str,
+    brightness: u8,
+) -> Result<(), MirajazzError> {
+    enqueue_render_command(device, device_id, RenderCommand::SetBrightness(brightness)).await
+}
+
+/// Writes the brightness without interleaving with an image upload
+async fn write_brightness(
     device: &Device,
     device_id: &str,
     brightness: u8,
@@ -352,7 +385,15 @@ pub async fn set_brightness(
         // Applied on wake up
         return Ok(());
     }
-    device.set_brightness(brightness).await
+    with_write_timeout("brightness", device.set_brightness(brightness)).await
+}
+
+/// Whether the brightness is zero. OpenDeck does that to idle devices, and when the
+/// computer is locked.
+async fn is_dark(device_id: &str) -> bool {
+    let io_lock = device_io_lock(device_id).await;
+    let io = io_lock.lock().await;
+    io.brightness == 0
 }
 
 /// Handles errors, returning true if should continue, returning false if an error is fatal
@@ -664,66 +705,8 @@ fn normalize_button_image(image: DynamicImage, width: u32, height: u32) -> Dynam
     let y = (height.saturating_sub(resized.height())) / 2;
 
     let _ = canvas.copy_from(&resized, x, y);
-    apply_rounded_corners(&mut canvas, BUTTON_CORNER_RADIUS);
 
     DynamicImage::ImageRgb8(canvas)
-}
-
-fn apply_rounded_corners(image: &mut RgbImage, radius: u32) {
-    let width = image.width();
-    let height = image.height();
-    let radius = radius.min(width / 2).min(height / 2);
-
-    if radius == 0 {
-        return;
-    }
-
-    let black = Rgb([0, 0, 0]);
-
-    // Only iterate the 4 corner regions — edge and center pixels are always inside.
-    let corners: [(u32, u32, u32, u32); 4] = [
-        (0, 0, radius, radius),
-        (width - radius, 0, width, radius),
-        (0, height - radius, radius, height),
-        (width - radius, height - radius, width, height),
-    ];
-    for (x0, y0, x1, y1) in corners {
-        for y in y0..y1 {
-            for x in x0..x1 {
-                if pixel_is_outside_rounded_rect(x, y, width, height, radius) {
-                    *image.get_pixel_mut(x, y) = black;
-                }
-            }
-        }
-    }
-}
-
-fn pixel_is_outside_rounded_rect(x: u32, y: u32, width: u32, height: u32, radius: u32) -> bool {
-    let right_start = width - radius;
-    let bottom_start = height - radius;
-    let radius_edge = u64::from(radius.saturating_sub(1));
-    let radius_squared = u64::from(radius) * u64::from(radius);
-
-    let dx = if x < radius {
-        Some(radius_edge - u64::from(x))
-    } else if x >= right_start {
-        Some(u64::from(x - right_start))
-    } else {
-        None
-    };
-
-    let dy = if y < radius {
-        Some(radius_edge - u64::from(y))
-    } else if y >= bottom_start {
-        Some(u64::from(y - bottom_start))
-    } else {
-        None
-    };
-
-    match (dx, dy) {
-        (Some(dx), Some(dy)) => dx * dx + dy * dy >= radius_squared,
-        _ => false,
-    }
 }
 
 fn blank_button_image(width: u32, height: u32) -> DynamicImage {
@@ -1012,6 +995,11 @@ impl RenderBatch {
             .any(|op| !matches!(op, None | Some(BatchedRenderOp::Clear)))
     }
 
+    /// Page switches and changes to the whole screen don't wait for the device to rest
+    fn is_urgent(&self) -> bool {
+        self.clear_all || self.redraw || self.sleep || self.brightness.is_some()
+    }
+
     fn apply(&mut self, command: RenderCommand) {
         match command {
             RenderCommand::SetImage {
@@ -1035,14 +1023,63 @@ impl RenderBatch {
                 self.set(position, BatchedRenderOp::Converted(image));
             }
             RenderCommand::Redraw => self.redraw = true,
+            RenderCommand::SetBrightness(brightness) => self.brightness = Some(brightness),
             RenderCommand::Sleep => self.sleep = true,
         }
+    }
+
+    /// Takes everything but the animation frames, which stay here until the screen is lit
+    fn take_without_frames(&mut self) -> RenderBatch {
+        let mut batch = std::mem::take(self);
+        for (kept, op) in self.ops.iter_mut().zip(batch.ops.iter_mut()) {
+            if matches!(op, Some(BatchedRenderOp::Converted(_))) {
+                *kept = op.take();
+            }
+        }
+        batch
+    }
+
+    /// Takes the keys for the next draw: a single animated one, the one that was drawn the
+    /// longest ago, and all the others. The rest of the animated keys stay here.
+    fn take_turn(&mut self, drawn_at: &[Option<Instant>; KEY_COUNT]) -> RenderBatch {
+        let mut batch = std::mem::take(self);
+        let animated =
+            drawn_at.map(|drawn_at| drawn_at.is_some_and(|at| at.elapsed() < ANIMATED_WITHIN));
+        let next = (0..KEY_COUNT)
+            .filter(|index| animated[*index] && batch.ops[*index].is_some())
+            .min_by_key(|index| drawn_at[*index]);
+
+        for (index, animated) in animated.into_iter().enumerate() {
+            if animated && Some(index) != next {
+                self.ops[index] = batch.ops[index].take();
+            }
+        }
+        batch
     }
 
     fn set(&mut self, position: u8, op: BatchedRenderOp) {
         // Out-of-range positions are logged by the validation
         if let Ok(index) = validate_button_position(position) {
             self.ops[index] = Some(op);
+        }
+    }
+}
+
+/// How long the device rests after drawing some images
+fn rest_after(images: usize) -> Duration {
+    (REST_PER_IMAGE * images as u32).min(MAX_REST)
+}
+
+/// Waits until the device has rested. Newer images replace the ones that are waiting.
+async fn wait_for_rest(
+    command_rx: &mut mpsc::UnboundedReceiver<RenderCommand>,
+    batch: &mut RenderBatch,
+    rested_at: Instant,
+) {
+    while !batch.is_urgent() {
+        match tokio::time::timeout_at(rested_at.into(), command_rx.recv()).await {
+            Ok(Some(command)) => batch.apply(command),
+            Ok(None) | Err(_) => break,
         }
     }
 }
@@ -1087,16 +1124,13 @@ async fn build_render_assets(
     let button_formats = (0..KEY_COUNT)
         .map(|position| get_image_format_for_key(kind, position as u8))
         .collect::<Vec<_>>();
-    let mut black_frames = Vec::with_capacity(button_formats.len());
 
-    for format in &button_formats {
-        let black_frame = blank_button_image(format.size.0 as u32, format.size.1 as u32);
-        black_frames.push(Arc::new(
-            convert_image_with_format(*format, black_frame).await?,
-        ));
-    }
+    // Every key has the same format
+    let format = get_image_format_for_key(kind, 0);
+    let black_image = blank_button_image(format.size.0 as u32, format.size.1 as u32);
+    let black_frame = Arc::new(convert_image_with_format(format, black_image).await?);
 
-    Ok((button_formats, black_frames))
+    Ok((button_formats, vec![black_frame; KEY_COUNT]))
 }
 
 async fn clear_screen(
@@ -1191,6 +1225,7 @@ async fn enqueue_render_command(
     Err(MirajazzError::BadData)
 }
 
+/// Draws a batch, returns how many images were sent
 #[allow(clippy::too_many_arguments)]
 async fn process_render_batch(
     device: &Device,
@@ -1201,14 +1236,14 @@ async fn process_render_batch(
     converted_image_cache: &mut LruCache<ConvertedImageCacheKey, Arc<Vec<u8>>>,
     shown: &mut [Option<KeyImage>; KEY_COUNT],
     batch: RenderBatch,
-) -> Result<(), MirajazzError> {
+) -> Result<usize, MirajazzError> {
     let io_lock = device_io_lock(device_id).await;
 
     if batch.clear_all && !batch.has_images() && !batch.redraw {
         let _io = io_lock.lock().await;
         clear_screen(device, device_id, kind, black_frames).await?;
         shown.fill(None);
-        return Ok(());
+        return Ok(0);
     }
 
     let RenderBatch {
@@ -1294,8 +1329,9 @@ async fn process_render_batch(
         }
     }
 
-    if uploads.is_empty() {
-        return Ok(());
+    let images = uploads.len();
+    if images == 0 {
+        return Ok(0);
     }
 
     // Deterministic device write order
@@ -1306,13 +1342,13 @@ async fn process_render_batch(
         device_id,
         clear_all,
         redraw,
-        uploads.len()
+        images
     );
 
     // Phase 2: Write to device sequentially (required by USB/HID protocol)
     // For large batches, add a small delay between writes: the firmware drops button
     // reports when it gets images without a break.
-    let is_large_batch = uploads.len() > LARGE_BATCH_THRESHOLD;
+    let is_large_batch = images > LARGE_BATCH_THRESHOLD;
     let io = io_lock.lock().await;
 
     if redraw {
@@ -1332,7 +1368,8 @@ async fn process_render_batch(
         }
     }
 
-    commit(device).await
+    commit(device).await?;
+    Ok(images)
 }
 
 async fn render_worker(
@@ -1352,30 +1389,43 @@ async fn render_worker(
     let mut converted_image_cache =
         LruCache::new(NonZeroUsize::new(IMAGE_CACHE_LIMIT).expect("cache limit must be non-zero"));
     let mut shown: [Option<KeyImage>; KEY_COUNT] = Default::default();
-    // Outlives an iteration while the device sleeps, to draw the latest images on wake up
+    // Outlives an iteration while the device sleeps or is dark, to draw the latest images
+    // when it lights up
     let mut batch = RenderBatch::default();
+    let mut rested_at = Instant::now();
+    let mut drawn_at: [Option<Instant>; KEY_COUNT] = [None; KEY_COUNT];
+    // Some keys are still waiting for their turn
+    let mut turns_left = false;
 
     loop {
-        let recv = tokio::select! {
-            recv = command_rx.recv() => recv,
-            _ = handle.shutdown_token.cancelled() => None,
-        };
+        if !std::mem::take(&mut turns_left) {
+            let recv = tokio::select! {
+                recv = command_rx.recv() => recv,
+                _ = handle.shutdown_token.cancelled() => None,
+            };
 
-        let Some(command) = recv else {
-            break;
-        };
+            let Some(command) = recv else {
+                break;
+            };
 
-        if matches!(command, RenderCommand::SetImage { .. }) {
-            // Images usually come in bursts. A short window collapses them into one batch.
-            tokio::select! {
-                _ = tokio::time::sleep(IMAGE_BATCH_WINDOW) => {},
-                _ = handle.shutdown_token.cancelled() => break,
+            if matches!(command, RenderCommand::SetImage { .. }) {
+                // Images usually come in bursts. A short window collapses them into one batch.
+                tokio::select! {
+                    _ = tokio::time::sleep(IMAGE_BATCH_WINDOW) => {},
+                    _ = handle.shutdown_token.cancelled() => break,
+                }
             }
+
+            batch.apply(command);
         }
 
-        batch.apply(command);
         while let Ok(command) = command_rx.try_recv() {
             batch.apply(command);
+        }
+
+        tokio::select! {
+            _ = wait_for_rest(&mut command_rx, &mut batch, rested_at) => {},
+            _ = handle.shutdown_token.cancelled() => break,
         }
 
         if batch.await_page {
@@ -1391,15 +1441,38 @@ async fn render_worker(
 
         let turn_off = std::mem::take(&mut batch.sleep);
 
-        let result = if sleep::is_asleep(&device_id) {
+        let brightness_result = match batch.brightness.take() {
+            Some(brightness) => write_brightness(&device, &device_id, brightness).await,
+            None => Ok(()),
+        };
+
+        let result = if let Err(err) = brightness_result {
+            Err(err)
+        } else if sleep::is_asleep(&device_id) {
             // A USB reset and the system waking up ask for a redraw, and may have turned
             // the display on
             if std::mem::take(&mut batch.redraw) || turn_off {
-                turn_display_off(&device, &device_id).await
+                turn_display_off(&device, &device_id).await.map(|()| 0)
             } else {
-                Ok(())
+                Ok(0)
             }
         } else {
+            // Drawing can break the key input, so don't animate a screen nobody can see
+            let ready = if is_dark(&device_id).await {
+                batch.take_without_frames()
+            } else if batch.clear_all || batch.redraw {
+                drawn_at.fill(None);
+                std::mem::take(&mut batch)
+            } else {
+                let turn = batch.take_turn(&drawn_at);
+                turns_left = batch.ops.iter().any(Option::is_some);
+                for (drawn_at, op) in drawn_at.iter_mut().zip(&turn.ops) {
+                    if op.is_some() {
+                        *drawn_at = Some(Instant::now());
+                    }
+                }
+                turn
+            };
             process_render_batch(
                 device.as_ref(),
                 &device_id,
@@ -1408,14 +1481,18 @@ async fn render_worker(
                 &black_frames,
                 &mut converted_image_cache,
                 &mut shown,
-                std::mem::take(&mut batch),
+                ready,
             )
             .await
         };
 
-        if let Err(err) = result {
-            if !handle_error(&device_id, err).await {
-                break;
+        match result {
+            Ok(0) => {}
+            Ok(images) => rested_at = Instant::now() + rest_after(images),
+            Err(err) => {
+                if !handle_error(&device_id, err).await {
+                    break;
+                }
             }
         }
 
@@ -1538,9 +1615,10 @@ mod tests {
     use super::{
         DEVICE_RENDERERS, DeviceRenderHandle, render_worker,
         shutdown_renderers,
-        BatchedRenderOp, BUTTON_CORNER_RADIUS, KeyImage, KeyUpdate, PAGE_SWITCH_QUIET, PAGE_SWITCH_TIMEOUT,
-        RenderBatch, RenderCommand, apply_rounded_corners, build_render_assets, collect_page,
+        BatchedRenderOp, KeyImage, KeyUpdate, PAGE_SWITCH_QUIET, PAGE_SWITCH_TIMEOUT,
+        RenderBatch, RenderCommand, build_render_assets, collect_page,
         converted_image_cache_key, image_reports, normalize_button_image, plan_key_update,
+        rest_after, wait_for_rest, MAX_REST, REST_PER_IMAGE,
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1623,6 +1701,109 @@ mod tests {
         assert_eq!(plan_key_update(Some(&op), Some(5), false, false), KeyUpdate::Keep);
         assert_eq!(plan_key_update(Some(&op), Some(4), false, false), KeyUpdate::Draw);
         assert_eq!(plan_key_update(Some(&op), Some(5), false, true), KeyUpdate::Resend);
+    }
+
+    #[test]
+    fn animation_frames_wait_while_the_screen_is_dark() {
+        let frame = |hash| RenderCommand::ShowImage {
+            position: 0,
+            image: converted(hash),
+        };
+        let mut batch = RenderBatch::default();
+        batch.apply(RenderCommand::ClearAll);
+        batch.apply(frame(5));
+        batch.apply(set_image(1, 7));
+
+        let ready = batch.take_without_frames();
+        assert!(ready.clear_all);
+        assert_eq!(ready.ops[0], None);
+        assert_eq!(ready.ops[1], Some(image_op(7)));
+
+        // Only the latest frame is left to draw
+        batch.apply(frame(6));
+        assert!(!batch.clear_all);
+        assert_eq!(batch.ops[0], Some(BatchedRenderOp::Converted(converted(6))));
+        assert_eq!(batch.ops[1], None);
+
+        // Unless the key shows something else by then
+        batch.apply(set_image(0, 8));
+        assert_eq!(batch.take_without_frames().ops[0], Some(image_op(8)));
+    }
+
+    #[test]
+    fn animated_keys_take_turns() {
+        let now = Instant::now();
+        let mut drawn_at = [None; KEY_COUNT];
+        drawn_at[0] = Some(now - Duration::from_millis(100));
+        drawn_at[1] = Some(now - Duration::from_millis(300));
+        drawn_at[2] = Some(now - Duration::from_millis(200));
+        let mut batch = RenderBatch::default();
+        for position in [0, 1, 2, 7, 8] {
+            batch.apply(set_image(position, 1));
+        }
+        let keys = |batch: &RenderBatch| -> Vec<usize> {
+            (0..KEY_COUNT).filter(|key| batch.ops[*key].is_some()).collect()
+        };
+
+        // The other keys don't have to wait
+        assert_eq!(keys(&batch.take_turn(&drawn_at)), [1, 7, 8]);
+        assert_eq!(keys(&batch), [0, 2]);
+
+        // Even if the first one has a new frame again
+        drawn_at[1] = Some(now);
+        batch.apply(set_image(1, 2));
+        assert_eq!(keys(&batch.take_turn(&drawn_at)), [2]);
+        drawn_at[2] = Some(now);
+        assert_eq!(keys(&batch.take_turn(&drawn_at)), [0]);
+        assert_eq!(keys(&batch.take_turn(&drawn_at)), [1]);
+        assert!(keys(&batch).is_empty());
+    }
+
+    #[test]
+    fn more_images_need_a_longer_rest() {
+        assert_eq!(rest_after(1), REST_PER_IMAGE);
+        assert_eq!(rest_after(2), REST_PER_IMAGE * 2);
+        assert_eq!(rest_after(KEY_COUNT), MAX_REST);
+    }
+
+    #[tokio::test]
+    async fn images_are_merged_while_the_device_rests() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for hash in [1, 2, 3] {
+            tx.send(set_image(0, hash)).unwrap();
+        }
+        tx.send(set_image(1, 4)).unwrap();
+        let mut batch = RenderBatch::default();
+        let rested_at = Instant::now() + Duration::from_millis(50);
+
+        wait_for_rest(&mut rx, &mut batch, rested_at).await;
+
+        assert!(Instant::now() >= rested_at);
+        assert_eq!(batch.ops[0], Some(image_op(3)));
+        assert_eq!(batch.ops[1], Some(image_op(4)));
+    }
+
+    #[tokio::test]
+    async fn page_switches_do_not_wait_for_the_rest() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(set_image(0, 1)).unwrap();
+        tx.send(RenderCommand::ClearAll).unwrap();
+        let mut batch = RenderBatch::default();
+        let rested_at = Instant::now() + Duration::from_secs(60);
+
+        wait_for_rest(&mut rx, &mut batch, rested_at).await;
+
+        assert!(Instant::now() < rested_at);
+        assert!(batch.await_page);
+    }
+
+    #[test]
+    fn latest_brightness_wins() {
+        let mut batch = RenderBatch::default();
+        batch.apply(RenderCommand::SetBrightness(0));
+        batch.apply(RenderCommand::SetBrightness(70));
+
+        assert_eq!(batch.brightness, Some(70));
     }
 
     #[tokio::test]
@@ -1799,29 +1980,13 @@ mod tests {
     }
 
     #[test]
-    fn rounded_corners_mask_all_four_corners_to_black() {
-        // Fixed radius: BUTTON_CORNER_RADIUS may be too small to mask any pixel.
-        let mut normalized = ImageBuffer::from_pixel(100, 100, Rgb([255, 255, 255]));
-
-        apply_rounded_corners(&mut normalized, 16);
-
-        assert_eq!(normalized.get_pixel(0, 0), &Rgb([0, 0, 0]));
-        assert_eq!(normalized.get_pixel(99, 0), &Rgb([0, 0, 0]));
-        assert_eq!(normalized.get_pixel(0, 99), &Rgb([0, 0, 0]));
-        assert_eq!(normalized.get_pixel(99, 99), &Rgb([0, 0, 0]));
-    }
-
-    #[test]
     fn normalized_image_preserves_center_content() {
         let source = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(100, 100, Rgb([255, 255, 255])));
 
         let normalized = normalize_button_image(source, 100, 100).to_rgb8();
 
         assert_eq!(normalized.get_pixel(50, 50), &Rgb([255, 255, 255]));
-        assert_eq!(
-            normalized.get_pixel(BUTTON_CORNER_RADIUS, BUTTON_CORNER_RADIUS),
-            &Rgb([255, 255, 255])
-        );
+        assert_eq!(normalized.get_pixel(0, 0), &Rgb([255, 255, 255]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

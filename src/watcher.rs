@@ -6,7 +6,7 @@ use mirajazz::{
 };
 use openaction::OUTBOUND_EVENT_MANAGER;
 use std::time::Duration;
-use tokio::time::MissedTickBehavior;
+use tokio::{sync::mpsc, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -18,6 +18,8 @@ use crate::{
 /// How often to re-check the HID bus. The watcher only reports hotplug events, and a
 /// device can come back (suspend/resume, hub reset) without one.
 const RESCAN_INTERVAL: Duration = Duration::from_secs(10);
+/// The periodic rescan finds the devices in the meantime
+const HOTPLUG_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 fn get_device_id(dev: &HidDeviceInfo) -> Option<String> {
     let kind = Kind::from_vid_pid(dev.vendor_id, dev.product_id)?;
@@ -87,6 +89,51 @@ async fn ensure_device_task(candidate: CandidateDevice) {
     TRACKER.spawn(device_task(candidate, token));
 }
 
+/// Sends hotplug events until the receiver is gone
+async fn forward_hotplug_events(
+    events: mpsc::UnboundedSender<DeviceLifecycleEvent>,
+) -> Result<(), MirajazzError> {
+    let mut watcher = DeviceWatcher::new();
+    let mut stream = watcher.watch(&QUERIES).await?;
+    log::info!("Watcher is ready");
+
+    while let Some(event) = stream.next().await {
+        if events.send(event).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Runs a task again whenever it ends, even by a panic, until the token is cancelled
+async fn keep_running<F, Fut>(token: CancellationToken, retry_delay: Duration, mut start: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), MirajazzError>> + Send + 'static,
+{
+    loop {
+        let mut task = tokio::spawn(start());
+
+        tokio::select! {
+            result = &mut task => match result {
+                Ok(Ok(())) => log::warn!("Hotplug events have ended"),
+                Ok(Err(err)) => log::warn!("Hotplug events are unavailable: {}", err),
+                Err(err) => log::error!("Hotplug events have failed: {}", err),
+            },
+            _ = token.cancelled() => {
+                task.abort();
+                return;
+            }
+        }
+
+        log::info!("Relying on the periodic rescan for {:?}", retry_delay);
+        tokio::select! {
+            _ = tokio::time::sleep(retry_delay) => {}
+            _ = token.cancelled() => return,
+        }
+    }
+}
+
 pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError> {
     // Retry initial scan with exponential backoff in case the HID subsystem
     // is not yet available (e.g. plugin starts before udev settles).
@@ -129,24 +176,21 @@ pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError>
         ensure_device_task(candidate).await;
     }
 
-    let mut watcher = DeviceWatcher::new();
-    let mut watcher_stream = match watcher.watch(&QUERIES).await {
-        Ok(stream) => {
-            log::info!("Watcher is ready");
-            stream.boxed()
-        }
-        Err(err) => {
-            log::warn!("Hotplug events unavailable, relying on the periodic rescan: {}", err);
-            futures_lite::stream::pending().boxed()
-        }
-    };
+    // mirajazz panics if a HID device, of any kind, is gone right after it was connected.
+    // In a task of its own that can't take the rescan down too.
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    TRACKER.spawn(keep_running(
+        token.clone(),
+        HOTPLUG_RETRY_DELAY,
+        move || forward_hotplug_events(event_tx.clone()),
+    ));
 
     let mut rescan = tokio::time::interval(RESCAN_INTERVAL);
     rescan.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         let ev = tokio::select! {
-            v = watcher_stream.next() => v,
+            v = event_rx.recv() => v,
             _ = rescan.tick() => {
                 match get_candidates().await {
                     Ok(candidates) => {
@@ -194,5 +238,45 @@ pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError>
 
             break Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tasks_are_restarted_after_a_panic() {
+        let token = CancellationToken::new();
+        let (run_tx, mut run_rx) = mpsc::unbounded_channel();
+        let mut runs = 0;
+        let supervisor = tokio::spawn(keep_running(
+            token.clone(),
+            Duration::from_millis(1),
+            move || {
+                runs += 1;
+                let run = runs;
+                let run_tx = run_tx.clone();
+                async move {
+                    run_tx.send(run).ok();
+                    if run == 1 {
+                        panic!("expected by the test");
+                    }
+                    std::future::pending().await
+                }
+            },
+        ));
+
+        let timeout = Duration::from_secs(5);
+        for run in [1, 2] {
+            let started = tokio::time::timeout(timeout, run_rx.recv()).await;
+            assert_eq!(started.expect("the task was not started"), Some(run));
+        }
+
+        token.cancel();
+        tokio::time::timeout(timeout, supervisor)
+            .await
+            .expect("the supervisor did not stop")
+            .unwrap();
     }
 }
