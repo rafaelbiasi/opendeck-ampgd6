@@ -31,11 +31,15 @@ Requires OpenDeck 2.5.0 or newer
 3. Linux: Download [udev rules](./40-opendeck-ampgd6.rules) and install them by copying into `/etc/udev/rules.d/` and running `sudo udevadm control --reload-rules`
 4. Unplug and plug again the device, restart OpenDeck
 
+## Troubleshooting
+
+Set `OPENDECK_AMPGD6_LOG=debug` (or `trace`) in the environment OpenDeck runs in to get verbose plugin logs, including every raw button report.
+
 ## Device specifications
 
 - Layout: 3 rows × 5 columns (15 buttons)
 - Protocol version: 1
-- Protocol version: 3 (D6 Rev. 2)
+- Protocol version: 2 (D6 Rev. 2)
 
 ## Building
 
@@ -44,23 +48,23 @@ Requires OpenDeck 2.5.0 or newer
 You'll need:
 
 - A Linux OS of some sort
-- Rust 1.87 and up with `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-gnu` targets installed
-- Docker
+- Docker (release builds run in a pinned `cargo-zigbuild` image)
+- Rust 1.87 and up, only for local development (`cargo test`, `cargo clippy`)
 - [just](https://just.systems)
-
-### Preparing environment
-
-```sh
-$ just prepare
-```
-
-This will build docker image for macOS crosscompilation
 
 ### Building a release package
 
 ```sh
 $ just package
 ```
+
+### Building for Linux ARM64 (Raspberry Pi)
+
+```sh
+$ just package-rpi
+```
+
+This creates a separate archive, `build-rpi/opendeck-ampgd6-rpi.plugin.zip`.
 
 ## Acknowledgments
 
