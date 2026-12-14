@@ -1134,16 +1134,13 @@ async fn build_render_assets(
     let button_formats = (0..KEY_COUNT)
         .map(|position| get_image_format_for_key(kind, position as u8))
         .collect::<Vec<_>>();
-    let mut black_frames = Vec::with_capacity(button_formats.len());
 
-    for format in &button_formats {
-        let black_frame = blank_button_image(format.size.0 as u32, format.size.1 as u32);
-        black_frames.push(Arc::new(
-            convert_image_with_format(*format, black_frame).await?,
-        ));
-    }
+    // Every key has the same format
+    let format = get_image_format_for_key(kind, 0);
+    let black_image = blank_button_image(format.size.0 as u32, format.size.1 as u32);
+    let black_frame = Arc::new(convert_image_with_format(format, black_image).await?);
 
-    Ok((button_formats, black_frames))
+    Ok((button_formats, vec![black_frame; KEY_COUNT]))
 }
 
 async fn clear_screen(
