@@ -59,7 +59,9 @@ mod linux {
     /// Errors from before the reset can still be on their way
     const RESET_COOLDOWN: Duration = Duration::from_secs(10);
     const RESET_SETTLE_TIME: Duration = Duration::from_millis(500);
+    const LOG_RETRY_DELAY: Duration = Duration::from_secs(30);
 
+    /// Only returns if the watchdog can't work at all
     pub async fn watch(
         device: &Device,
         device_id: &str,
@@ -82,6 +84,27 @@ mod linux {
             ));
         }
 
+        loop {
+            if let Err(err) = follow_log(device, device_id, &usb_dir, &needle, input_reset).await {
+                log::warn!(
+                    "Input watchdog of {} was interrupted: {}. Restarting in {:?}",
+                    device_id,
+                    err,
+                    LOG_RETRY_DELAY
+                );
+            }
+            tokio::time::sleep(LOG_RETRY_DELAY).await;
+        }
+    }
+
+    /// Resets the device each time its input breaks, until the log can't be read anymore
+    async fn follow_log(
+        device: &Device,
+        device_id: &str,
+        usb_dir: &Path,
+        needle: &str,
+        input_reset: &Notify,
+    ) -> io::Result<()> {
         let mut follower = journalctl(&["-f", "-n", "0"])
             .stdout(Stdio::piped())
             .spawn()?;
@@ -94,14 +117,14 @@ mod linux {
         log::info!("Input watchdog is on for {}", device_id);
 
         loop {
-            wait_for_storm(&mut log, &needle).await?;
+            wait_for_storm(&mut log, needle).await?;
             log::warn!("Key input of {} is broken, resetting the USB device", device_id);
 
             let result = {
                 // Keep image uploads and keepalives away from the reset
                 let io_lock = device_io_lock(device_id).await;
                 let _io = io_lock.lock().await;
-                let usb_dir = usb_dir.clone();
+                let usb_dir = usb_dir.to_path_buf();
                 let result = spawn_blocking(move || usb_reset(&usb_dir))
                     .await
                     .map_err(io::Error::other)?;
