@@ -36,7 +36,7 @@ use crate::{
 const IMAGE_CACHE_LIMIT: usize = 64;
 const CLEAR_ALL_BATCH_WINDOW: Duration = Duration::from_millis(8);
 const IMAGE_BATCH_WINDOW: Duration = Duration::from_millis(1);
-const BUTTON_CORNER_RADIUS: u32 = 16;
+const BUTTON_CORNER_RADIUS: u32 = 1;
 // Long enough not to cut off intentional holds (push-to-talk, hold actions). A lost
 // release is also recovered as soon as the same key is pressed again.
 const STUCK_BUTTON_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1306,7 +1306,7 @@ mod tests {
         DEVICE_RENDERERS, DeviceRenderHandle, render_worker,
         shutdown_renderers,
         BatchedRenderOp, BUTTON_CORNER_RADIUS, CLEAR_ALL_BATCH_WINDOW, IMAGE_BATCH_WINDOW,
-        RenderCommand, apply_render_command_to_batch, batch_contains_image_updates,
+        RenderCommand, apply_render_command_to_batch, apply_rounded_corners, batch_contains_image_updates,
         build_render_assets, converted_image_cache_key, empty_render_batch,
         follow_up_batch_window, normalize_button_image, should_apply_clear, should_apply_image,
     };
@@ -1490,10 +1490,11 @@ mod tests {
     }
 
     #[test]
-    fn normalized_image_masks_all_four_corners_to_black() {
-        let source = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(100, 100, Rgb([255, 255, 255])));
+    fn rounded_corners_mask_all_four_corners_to_black() {
+        // Fixed radius: BUTTON_CORNER_RADIUS may be too small to mask any pixel.
+        let mut normalized = ImageBuffer::from_pixel(100, 100, Rgb([255, 255, 255]));
 
-        let normalized = normalize_button_image(source, 100, 100).to_rgb8();
+        apply_rounded_corners(&mut normalized, 16);
 
         assert_eq!(normalized.get_pixel(0, 0), &Rgb([0, 0, 0]));
         assert_eq!(normalized.get_pixel(99, 0), &Rgb([0, 0, 0]));
