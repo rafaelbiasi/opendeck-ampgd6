@@ -1,4 +1,8 @@
-use device::{handle_error, handle_set_image, redraw, set_brightness, shutdown_renderers};
+use device::{
+    handle_error, handle_set_image, redraw, set_brightness, shutdown_renderers,
+    sleep_until_key_press,
+};
+use mappings::key_position;
 use mirajazz::{device::Device, error::MirajazzError};
 use openaction::*;
 use std::{
@@ -17,11 +21,14 @@ use tokio::signal::unix::{SignalKind, signal};
 /// in-flight write can finish, but a stuck device can't keep the process alive.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
+mod animated_gif;
 mod device;
 mod input_watchdog;
 mod inputs;
 mod mappings;
+mod pages;
 mod parent_watchdog;
+mod sleep;
 mod watcher;
 
 pub static DEVICES: LazyLock<RwLock<HashMap<String, Arc<Device>>>> =
@@ -72,6 +79,12 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
         }
 
         let id = event.device.clone();
+
+        if let (Some(position), Some(_)) = (event.position, &event.image) {
+            if animated_gif::is_playing(&id, position).await {
+                return Ok(());
+            }
+        }
 
         let device = DEVICES.read().await.get(&event.device).cloned();
 
@@ -128,9 +141,77 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
 }
 
 struct ActionEventHandler {}
-impl openaction::ActionEventHandler for ActionEventHandler {}
+impl openaction::ActionEventHandler for ActionEventHandler {
+    async fn key_down(
+        &self,
+        event: KeyEvent,
+        _outbound: &mut OutboundEventManager,
+    ) -> EventHandlerResult {
+        if event.action == sleep::ACTION_UUID {
+            let key = key_position(event.payload.coordinates);
+            if sleep::sleep_pressed(&event.device, key) {
+                if let Err(err) = sleep_until_key_press(&event.device).await {
+                    report_error(event.device, err);
+                }
+            }
+        } else {
+            pages::key_down(&event.action, event.context, event.device);
+        }
+        Ok(())
+    }
+
+    async fn key_up(
+        &self,
+        event: KeyEvent,
+        _outbound: &mut OutboundEventManager,
+    ) -> EventHandlerResult {
+        if event.action == animated_gif::ACTION_UUID {
+            animated_gif::run_command(&event.payload.settings);
+        }
+        Ok(())
+    }
+
+    async fn did_receive_settings(
+        &self,
+        event: DidReceiveSettingsEvent,
+        _outbound: &mut OutboundEventManager,
+    ) -> EventHandlerResult {
+        if event.action == animated_gif::ACTION_UUID {
+            let key = key_position(event.payload.coordinates);
+            animated_gif::start(event.context, event.device, key, &event.payload.settings).await;
+        }
+        Ok(())
+    }
+
+    async fn will_appear(
+        &self,
+        event: AppearEvent,
+        outbound: &mut OutboundEventManager,
+    ) -> EventHandlerResult {
+        if event.action == animated_gif::ACTION_UUID {
+            let key = key_position(event.payload.coordinates);
+            animated_gif::start(event.context, event.device, key, &event.payload.settings).await;
+        } else if event.action == pages::COUNTER_UUID {
+            pages::show_counter(event.context, &event.device, outbound).await;
+        }
+        Ok(())
+    }
+
+    async fn will_disappear(
+        &self,
+        event: AppearEvent,
+        _outbound: &mut OutboundEventManager,
+    ) -> EventHandlerResult {
+        if event.action == animated_gif::ACTION_UUID {
+            animated_gif::stop(&event.context).await;
+        }
+        Ok(())
+    }
+}
 
 async fn shutdown() {
+    animated_gif::stop_all().await;
+
     let tokens = TOKENS.write().await;
 
     for (_, token) in tokens.iter() {

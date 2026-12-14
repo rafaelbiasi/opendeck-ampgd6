@@ -2,6 +2,7 @@ use mirajazz::{
     device::DeviceQuery,
     types::{HidDeviceInfo, ImageFormat, ImageMirroring, ImageMode, ImageRotation},
 };
+use openaction::Coordinates;
 
 // Device namespace: must be unique between all the plugins, 2 characters long and match `DeviceNamespace` field in `manifest.json`
 // Previously used "99" from the source project akp153, now changed to "d6" for this plugin
@@ -26,6 +27,14 @@ pub const AMPGD6_QUERY: DeviceQuery = DeviceQuery::new(65440, 1, FIFINE_VID, AMP
 pub const AMPGD6REV2_QUERY: DeviceQuery = DeviceQuery::new(65440, 1, FIFINE_VID, AMPGD6REV2_PID);
 
 pub const QUERIES: [DeviceQuery; 2] = [AMPGD6_QUERY, AMPGD6REV2_QUERY];
+
+/// Position of a key from its coordinates, the same one that OpenDeck uses
+pub fn key_position(coordinates: Coordinates) -> u8 {
+    coordinates
+        .row
+        .saturating_mul(COL_COUNT as u8)
+        .saturating_add(coordinates.column)
+}
 
 /// Returns correct image format for device kind and key
 pub fn get_image_format_for_key(kind: &Kind, _key: u8) -> ImageFormat {

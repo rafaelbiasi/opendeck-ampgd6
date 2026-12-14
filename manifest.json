@@ -14,6 +14,53 @@
     { "Platform": "mac", "MinimumVersion": "11.3" },
     { "Platform": "windows", "MinimumVersion": "10" }
   ],
-  "Actions": [],
+  "Actions": [
+    {
+      "Name": "Previous Page",
+      "UUID": "st.lynx.plugins.opendeck-ampgd6.prevpage",
+      "Icon": "assets/actions/prev",
+      "Tooltip": "Go to the previous page",
+      "Controllers": ["Keypad"],
+      "SupportedInMultiActions": false,
+      "States": [{ "Image": "assets/actions/prev" }]
+    },
+    {
+      "Name": "Next Page",
+      "UUID": "st.lynx.plugins.opendeck-ampgd6.nextpage",
+      "Icon": "assets/actions/next",
+      "Tooltip": "Go to the next page",
+      "Controllers": ["Keypad"],
+      "SupportedInMultiActions": false,
+      "States": [{ "Image": "assets/actions/next" }]
+    },
+    {
+      "Name": "Page Counter",
+      "UUID": "st.lynx.plugins.opendeck-ampgd6.pagecounter",
+      "Icon": "assets/actions/counter",
+      "Tooltip": "Shows the current page. Press it to go to the first one",
+      "Controllers": ["Keypad"],
+      "SupportedInMultiActions": false,
+      "States": [{ "Image": "assets/actions/counter" }]
+    },
+    {
+      "Name": "Sleep",
+      "UUID": "st.lynx.plugins.opendeck-ampgd6.sleep",
+      "Icon": "assets/actions/sleep",
+      "Tooltip": "Turn the screen off until a key is pressed",
+      "Controllers": ["Keypad"],
+      "SupportedInMultiActions": false,
+      "States": [{ "Image": "assets/actions/sleep" }]
+    },
+    {
+      "Name": "Animated GIF",
+      "UUID": "st.lynx.plugins.opendeck-ampgd6.animatedgif",
+      "Icon": "assets/actions/gif",
+      "Tooltip": "Play a GIF on the key",
+      "PropertyInspectorPath": "propertyInspector/animatedGif.html",
+      "Controllers": ["Keypad"],
+      "SupportedInMultiActions": false,
+      "States": [{ "Image": "assets/actions/gif" }]
+    }
+  ],
   "DeviceNamespace": "d6"
 }

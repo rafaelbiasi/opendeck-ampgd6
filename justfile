@@ -39,7 +39,7 @@ clean:
 collect:
     rm -rf build
     mkdir -p build/{{id}}
-    cp -r assets build/{{id}}
+    cp -r assets propertyInspector build/{{id}}
     cp manifest.json build/{{id}}
     cp target/plugin-linux/x86_64-unknown-linux-gnu/release/opendeck-ampgd6 build/{{id}}/opendeck-ampgd6-linux
     cp target/plugin-mac/universal2-apple-darwin/release/opendeck-ampgd6 build/{{id}}/opendeck-ampgd6-mac
@@ -59,7 +59,7 @@ build-rpi:
 collect-rpi:
     rm -rf build-rpi
     mkdir -p build-rpi/{{id}}
-    cp -r assets build-rpi/{{id}}
+    cp -r assets propertyInspector build-rpi/{{id}}
     cp manifest.json build-rpi/{{id}}
     cp target/plugin-rpi/aarch64-unknown-linux-gnu/release/opendeck-ampgd6 build-rpi/{{id}}/opendeck-ampgd6-linux
 
