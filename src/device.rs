@@ -239,6 +239,12 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
         retry_delay = (retry_delay * 2).min(MAX_INIT_RETRY_DELAY);
     };
 
+    // What `init_device` has set. OpenDeck sends the right one after the registration.
+    {
+        let io_lock = device_io_lock(&candidate.id).await;
+        io_lock.lock().await.brightness = DEFAULT_BRIGHTNESS;
+    }
+
     log::info!("Registering device {}", candidate.id);
     let mut registered = false;
     if let Some(outbound) = OUTBOUND_EVENT_MANAGER.lock().await.as_mut() {
@@ -365,6 +371,14 @@ async fn write_brightness(
         return Ok(());
     }
     with_write_timeout("brightness", device.set_brightness(brightness)).await
+}
+
+/// Whether the brightness is zero. OpenDeck does that to idle devices, and when the
+/// computer is locked.
+async fn is_dark(device_id: &str) -> bool {
+    let io_lock = device_io_lock(device_id).await;
+    let io = io_lock.lock().await;
+    io.brightness == 0
 }
 
 /// Handles errors, returning true if should continue, returning false if an error is fatal
@@ -1052,6 +1066,17 @@ impl RenderBatch {
         }
     }
 
+    /// Takes everything but the animation frames, which stay here until the screen is lit
+    fn take_without_frames(&mut self) -> RenderBatch {
+        let mut batch = std::mem::take(self);
+        for (kept, op) in self.ops.iter_mut().zip(batch.ops.iter_mut()) {
+            if matches!(op, Some(BatchedRenderOp::Converted(_))) {
+                *kept = op.take();
+            }
+        }
+        batch
+    }
+
     fn set(&mut self, position: u8, op: BatchedRenderOp) {
         // Out-of-range positions are logged by the validation
         if let Ok(index) = validate_button_position(position) {
@@ -1365,7 +1390,8 @@ async fn render_worker(
     let mut converted_image_cache =
         LruCache::new(NonZeroUsize::new(IMAGE_CACHE_LIMIT).expect("cache limit must be non-zero"));
     let mut shown: [Option<KeyImage>; KEY_COUNT] = Default::default();
-    // Outlives an iteration while the device sleeps, to draw the latest images on wake up
+    // Outlives an iteration while the device sleeps or is dark, to draw the latest images
+    // when it lights up
     let mut batch = RenderBatch::default();
 
     loop {
@@ -1420,6 +1446,12 @@ async fn render_worker(
                 Ok(())
             }
         } else {
+            // Drawing can break the key input, so don't animate a screen nobody can see
+            let ready = if is_dark(&device_id).await {
+                batch.take_without_frames()
+            } else {
+                std::mem::take(&mut batch)
+            };
             process_render_batch(
                 device.as_ref(),
                 &device_id,
@@ -1428,7 +1460,7 @@ async fn render_worker(
                 &black_frames,
                 &mut converted_image_cache,
                 &mut shown,
-                std::mem::take(&mut batch),
+                ready,
             )
             .await
         };
@@ -1643,6 +1675,33 @@ mod tests {
         assert_eq!(plan_key_update(Some(&op), Some(5), false, false), KeyUpdate::Keep);
         assert_eq!(plan_key_update(Some(&op), Some(4), false, false), KeyUpdate::Draw);
         assert_eq!(plan_key_update(Some(&op), Some(5), false, true), KeyUpdate::Resend);
+    }
+
+    #[test]
+    fn animation_frames_wait_while_the_screen_is_dark() {
+        let frame = |hash| RenderCommand::ShowImage {
+            position: 0,
+            image: converted(hash),
+        };
+        let mut batch = RenderBatch::default();
+        batch.apply(RenderCommand::ClearAll);
+        batch.apply(frame(5));
+        batch.apply(set_image(1, 7));
+
+        let ready = batch.take_without_frames();
+        assert!(ready.clear_all);
+        assert_eq!(ready.ops[0], None);
+        assert_eq!(ready.ops[1], Some(image_op(7)));
+
+        // Only the latest frame is left to draw
+        batch.apply(frame(6));
+        assert!(!batch.clear_all);
+        assert_eq!(batch.ops[0], Some(BatchedRenderOp::Converted(converted(6))));
+        assert_eq!(batch.ops[1], None);
+
+        // Unless the key shows something else by then
+        batch.apply(set_image(0, 8));
+        assert_eq!(batch.take_without_frames().ops[0], Some(image_op(8)));
     }
 
     #[test]

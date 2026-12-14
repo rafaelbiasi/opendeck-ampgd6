@@ -51,6 +51,7 @@ Page switching needs OpenDeck 2.6.0 or newer. On Linux it is faster with `gdbus`
 - Files up to 25 MB, 2048x2048 and 500 frames. Frames are limited to 10 per second, faster GIFs skip some of them
 - The firmware can lose key presses while it draws, so avoid many GIFs on the same page
 - The key always shows the GIF: no title, and no effect when pressed
+- GIFs pause while the brightness is zero, like when OpenDeck puts an idle device to sleep
 - The command runs in the system shell with your user's permissions. Check it before using a profile made by someone else
 
 ## Troubleshooting
