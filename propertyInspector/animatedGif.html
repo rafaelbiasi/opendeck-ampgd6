@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<style>
+			body { margin: 14px; color: #ddd; font: 13px sans-serif; }
+			label { display: block; margin: 12px 0 4px; }
+			input { box-sizing: border-box; width: 100%; padding: 6px; color: #eee; background: #333; border: 1px solid #555; border-radius: 4px; }
+			p { color: #aaa; line-height: 1.4; }
+		</style>
+		<script>
+			let save = () => {};
+			function connectElgatoStreamDeckSocket(port, uuid, registerEvent, info, actionInfo) {
+				const action = JSON.parse(actionInfo);
+				const socket = new WebSocket("ws://localhost:" + port);
+				const path = document.getElementById("path");
+				const command = document.getElementById("command");
+				path.value = action.payload.settings.path || "";
+				command.value = action.payload.settings.command || "";
+
+				socket.onopen = () => socket.send(JSON.stringify({ event: registerEvent, uuid }));
+				save = () => socket.send(JSON.stringify({
+					event: "setSettings",
+					context: action.context,
+					payload: { path: path.value.trim(), command: command.value.trim() }
+				}));
+			}
+		</script>
+	</head>
+	<body>
+		<label for="path">GIF file</label>
+		<input id="path" onchange="save()" placeholder="/home/user/Pictures/icon.gif" />
+		<p>Full path of a GIF on this computer, up to 25 MB.</p>
+		<label for="command">Command to run when the key is released (optional)</label>
+		<input id="command" onchange="save()" placeholder="xdg-open https://example.com" />
+	</body>
+</html>

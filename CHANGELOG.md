@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### 🚀 Features
+
+- *(sleep)* Add a button that turns the screen off until a key is pressed (based on tboneishh/opendeck-ampgd6)
+- *(pages)* Add next page, previous page and page counter buttons (based on tboneishh/opendeck-ampgd6)
+- *(gif)* Add an animated GIF action, with an optional command on key release (based on Crisito87/opendeck-ampgd6)
+
 ## [0.4.0] - 2026-12-14
 
 ### 🚀 Features

@@ -30,6 +30,7 @@ use crate::{
         COL_COUNT, CandidateDevice, ENCODER_COUNT, KEY_COUNT, Kind, ROW_COUNT,
         get_image_format_for_key,
     },
+    sleep,
 };
 
 const IMAGE_CACHE_LIMIT: usize = 64;
@@ -95,14 +96,22 @@ enum RenderCommand {
         position: u8,
     },
     ClearAll,
+    /// Shows an image that is already in the format of the device
+    ShowImage {
+        position: u8,
+        image: KeyImage,
+    },
     /// Sends every key again, whatever the device is believed to show
     Redraw,
+    /// Turns the display off. [`sleep`] keeps it that way until a key is pressed.
+    Sleep,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BatchedRenderOp {
     Clear,
     Image { image_hash: u64, payload: Arc<str> },
+    Converted(KeyImage),
 }
 
 struct DeviceRenderHandle {
@@ -116,12 +125,15 @@ struct DeviceRenderHandle {
 struct RenderBatch {
     ops: [Option<BatchedRenderOp>; KEY_COUNT],
     clear_all: bool,
+    /// The keys that follow a `clear_all` may still be on their way
+    await_page: bool,
     redraw: bool,
+    sleep: bool,
 }
 
-/// Image a key is currently showing
-#[derive(Clone)]
-struct ShownImage {
+/// An image in the format of the device
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyImage {
     hash: u64,
     data: Arc<Vec<u8>>,
 }
@@ -257,6 +269,8 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
         return;
     }
 
+    sleep::forget(&candidate.id);
+
     let device = Arc::new(device);
     DEVICES
         .write()
@@ -312,6 +326,10 @@ async fn keepalive_task(device: &Device, candidate: &CandidateDevice) {
         interval.tick().await;
 
         let _io = io_lock.lock().await;
+        // It could turn the display back on
+        if sleep::is_asleep(&candidate.id) {
+            continue;
+        }
         match tokio::time::timeout(USB_WRITE_TIMEOUT, device.keep_alive()).await {
             Ok(Ok(())) => log::trace!("Keepalive sent to {}", candidate.id),
             // Not fatal: if the device is really gone, the reader reports it.
@@ -330,6 +348,10 @@ pub async fn set_brightness(
     let io_lock = device_io_lock(device_id).await;
     let mut io = io_lock.lock().await;
     io.brightness = brightness;
+    if sleep::is_asleep(device_id) {
+        // Applied on wake up
+        return Ok(());
+    }
     device.set_brightness(brightness).await
 }
 
@@ -619,6 +641,14 @@ async fn input_dispatch_worker(
             updates.push(more);
         }
 
+        for update in &updates {
+            if let DeviceStateUpdate::ButtonDown(key) = update {
+                if sleep::key_pressed(&device_id, *key) {
+                    wake_up(&device_id).await;
+                }
+            }
+        }
+
         if let Some(outbound) = OUTBOUND_EVENT_MANAGER.lock().await.as_mut() {
             for update in updates {
                 dispatch_single_update(outbound, &device_id, update).await;
@@ -775,6 +805,13 @@ async fn turn_display_on(device: &Device) -> Result<(), MirajazzError> {
             .await
     })
     .await
+}
+
+/// Turns the display off (`HAN`)
+async fn turn_display_off(device: &Device, device_id: &str) -> Result<(), MirajazzError> {
+    let io_lock = device_io_lock(device_id).await;
+    let _io = io_lock.lock().await;
+    with_write_timeout("display off", device.sleep()).await
 }
 
 fn resolve_device_kind(device: &Device, device_id: &str) -> Result<Kind, MirajazzError> {
@@ -941,9 +978,15 @@ fn plan_key_update(
     clear_all: bool,
     redraw: bool,
 ) -> KeyUpdate {
+    let new_hash = match op {
+        Some(BatchedRenderOp::Image { image_hash, .. }) => Some(*image_hash),
+        Some(BatchedRenderOp::Converted(image)) => Some(image.hash),
+        Some(BatchedRenderOp::Clear) | None => None,
+    };
+
     match op {
-        Some(BatchedRenderOp::Image { image_hash, .. }) => {
-            if shown_hash != Some(*image_hash) {
+        _ if new_hash.is_some() => {
+            if shown_hash != new_hash {
                 KeyUpdate::Draw
             } else if redraw {
                 KeyUpdate::Resend
@@ -966,7 +1009,7 @@ impl RenderBatch {
     fn has_images(&self) -> bool {
         self.ops
             .iter()
-            .any(|op| matches!(op, Some(BatchedRenderOp::Image { .. })))
+            .any(|op| !matches!(op, None | Some(BatchedRenderOp::Clear)))
     }
 
     fn apply(&mut self, command: RenderCommand) {
@@ -985,9 +1028,14 @@ impl RenderBatch {
             RenderCommand::ClearButton { position } => self.set(position, BatchedRenderOp::Clear),
             RenderCommand::ClearAll => {
                 self.clear_all = true;
+                self.await_page = true;
                 self.ops.fill(None);
             }
+            RenderCommand::ShowImage { position, image } => {
+                self.set(position, BatchedRenderOp::Converted(image));
+            }
             RenderCommand::Redraw => self.redraw = true,
+            RenderCommand::Sleep => self.sleep = true,
         }
     }
 
@@ -1008,7 +1056,12 @@ async fn collect_page(
     let mut deadline = Instant::now() + PAGE_SWITCH_TIMEOUT;
 
     while batch.ops.iter().any(Option::is_none) {
-        let wait_until = if batch.ops.iter().any(Option::is_some) {
+        // Animation frames come right away, before OpenDeck has rendered anything
+        let page_started = batch
+            .ops
+            .iter()
+            .any(|op| !matches!(op, None | Some(BatchedRenderOp::Converted(_))));
+        let wait_until = if page_started {
             deadline.min(Instant::now() + PAGE_SWITCH_QUIET)
         } else {
             deadline
@@ -1025,6 +1078,7 @@ async fn collect_page(
             Ok(None) | Err(_) => break,
         }
     }
+    batch.await_page = false;
 }
 
 async fn build_render_assets(
@@ -1145,7 +1199,7 @@ async fn process_render_batch(
     button_formats: &[ImageFormat],
     black_frames: &[Arc<Vec<u8>>],
     converted_image_cache: &mut LruCache<ConvertedImageCacheKey, Arc<Vec<u8>>>,
-    shown: &mut [Option<ShownImage>; KEY_COUNT],
+    shown: &mut [Option<KeyImage>; KEY_COUNT],
     batch: RenderBatch,
 ) -> Result<(), MirajazzError> {
     let io_lock = device_io_lock(device_id).await;
@@ -1161,12 +1215,13 @@ async fn process_render_batch(
         ops,
         clear_all,
         redraw,
+        ..
     } = batch;
 
     // Phase 1: Work out what to send to each key (`None` blanks it), resolving cache hits.
     // Cache misses are launched in parallel so all CPU work overlaps.
-    let mut uploads: Vec<(usize, Option<ShownImage>)> = Vec::new();
-    let mut decode_tasks: tokio::task::JoinSet<(usize, Result<ShownImage, MirajazzError>)> =
+    let mut uploads: Vec<(usize, Option<KeyImage>)> = Vec::new();
+    let mut decode_tasks: tokio::task::JoinSet<(usize, Result<KeyImage, MirajazzError>)> =
         tokio::task::JoinSet::new();
 
     for (index, op) in ops.into_iter().enumerate() {
@@ -1177,19 +1232,23 @@ async fn process_render_batch(
             KeyUpdate::Blank => uploads.push((index, None)),
             KeyUpdate::Resend => uploads.push((index, shown[index].clone())),
             KeyUpdate::Draw => {
-                let Some(BatchedRenderOp::Image {
-                    image_hash,
-                    payload,
-                }) = op
-                else {
-                    continue;
+                let (image_hash, payload) = match op {
+                    Some(BatchedRenderOp::Image {
+                        image_hash,
+                        payload,
+                    }) => (image_hash, payload),
+                    Some(BatchedRenderOp::Converted(image)) => {
+                        uploads.push((index, Some(image)));
+                        continue;
+                    }
+                    Some(BatchedRenderOp::Clear) | None => continue,
                 };
                 let format = button_formats[index];
                 let cache_key = converted_image_cache_key(image_hash, format);
 
                 if let Some(cached) = converted_image_cache.get(&cache_key) {
                     // Cache hit — resolve immediately
-                    let image = ShownImage {
+                    let image = KeyImage {
                         hash: image_hash,
                         data: cached.clone(),
                     };
@@ -1201,7 +1260,7 @@ async fn process_render_batch(
                         let result =
                             decode_and_convert_button_image(&dev_id, index as u8, format, payload)
                                 .await
-                                .map(|data| ShownImage {
+                                .map(|data| KeyImage {
                                     hash: image_hash,
                                     data: Arc::new(data),
                                 });
@@ -1292,7 +1351,9 @@ async fn render_worker(
     };
     let mut converted_image_cache =
         LruCache::new(NonZeroUsize::new(IMAGE_CACHE_LIMIT).expect("cache limit must be non-zero"));
-    let mut shown: [Option<ShownImage>; KEY_COUNT] = Default::default();
+    let mut shown: [Option<KeyImage>; KEY_COUNT] = Default::default();
+    // Outlives an iteration while the device sleeps, to draw the latest images on wake up
+    let mut batch = RenderBatch::default();
 
     loop {
         let recv = tokio::select! {
@@ -1303,8 +1364,6 @@ async fn render_worker(
         let Some(command) = recv else {
             break;
         };
-
-        let mut batch = RenderBatch::default();
 
         if matches!(command, RenderCommand::SetImage { .. }) {
             // Images usually come in bursts. A short window collapses them into one batch.
@@ -1319,7 +1378,7 @@ async fn render_worker(
             batch.apply(command);
         }
 
-        if batch.clear_all {
+        if batch.await_page {
             tokio::select! {
                 _ = collect_page(&mut command_rx, &mut batch) => {},
                 _ = handle.shutdown_token.cancelled() => break,
@@ -1330,17 +1389,29 @@ async fn render_worker(
             break;
         };
 
-        let result = process_render_batch(
-            device.as_ref(),
-            &device_id,
-            &kind,
-            &button_formats,
-            &black_frames,
-            &mut converted_image_cache,
-            &mut shown,
-            batch,
-        )
-        .await;
+        let turn_off = std::mem::take(&mut batch.sleep);
+
+        let result = if sleep::is_asleep(&device_id) {
+            // A USB reset and the system waking up ask for a redraw, and may have turned
+            // the display on
+            if std::mem::take(&mut batch.redraw) || turn_off {
+                turn_display_off(&device, &device_id).await
+            } else {
+                Ok(())
+            }
+        } else {
+            process_render_batch(
+                device.as_ref(),
+                &device_id,
+                &kind,
+                &button_formats,
+                &black_frames,
+                &mut converted_image_cache,
+                &mut shown,
+                std::mem::take(&mut batch),
+            )
+            .await
+        };
 
         if let Err(err) = result {
             if !handle_error(&device_id, err).await {
@@ -1360,6 +1431,61 @@ async fn render_worker(
 /// without disconnecting, and unchanged images are otherwise never sent again.
 pub async fn redraw(device: &Device, device_id: &str) -> Result<(), MirajazzError> {
     enqueue_render_command(device, device_id, RenderCommand::Redraw).await
+}
+
+/// Turns the display off until a key is pressed
+pub async fn sleep_until_key_press(device_id: &str) -> Result<(), MirajazzError> {
+    log::info!("Putting {} to sleep", device_id);
+    let Some(device) = DEVICES.read().await.get(device_id).cloned() else {
+        return Ok(());
+    };
+    enqueue_render_command(&device, device_id, RenderCommand::Sleep).await
+}
+
+async fn wake_up(device_id: &str) {
+    log::info!("Waking {} up", device_id);
+    let Some(device) = DEVICES.read().await.get(device_id).cloned() else {
+        return;
+    };
+    if let Err(err) = redraw(&device, device_id).await {
+        log::warn!("Failed to wake {} up: {}", device_id, err);
+    }
+}
+
+/// The kind of a device, if it is connected
+pub async fn device_kind(device_id: &str) -> Option<Kind> {
+    let devices = DEVICES.read().await;
+    let device = devices.get(device_id)?;
+    Kind::from_vid_pid(device.vid, device.pid)
+}
+
+/// Converts an image to the format of the device. CPU heavy, keep it off the runtime.
+pub fn encode_key_image(kind: &Kind, image: DynamicImage) -> Result<KeyImage, MirajazzError> {
+    // Every key has the same format
+    let format = get_image_format_for_key(kind, 0);
+    let image = normalize_button_image(image, format.size.0 as u32, format.size.1 as u32);
+    let data = convert_image_with_format_sync(format, image)?;
+
+    let mut hasher = AHasher::default();
+    data.hash(&mut hasher);
+    Ok(KeyImage {
+        hash: hasher.finish(),
+        data: Arc::new(data),
+    })
+}
+
+/// Shows a converted image on a key. Returns false if the device is not connected.
+pub async fn show_key_image(device_id: &str, position: u8, image: KeyImage) -> bool {
+    let Some(device) = DEVICES.read().await.get(device_id).cloned() else {
+        return false;
+    };
+    enqueue_render_command(
+        &device,
+        device_id,
+        RenderCommand::ShowImage { position, image },
+    )
+    .await
+    .is_ok()
 }
 
 /// Handles different combinations of "set image" event, including clearing the specific buttons and whole device
@@ -1412,7 +1538,7 @@ mod tests {
     use super::{
         DEVICE_RENDERERS, DeviceRenderHandle, render_worker,
         shutdown_renderers,
-        BatchedRenderOp, BUTTON_CORNER_RADIUS, KeyUpdate, PAGE_SWITCH_QUIET, PAGE_SWITCH_TIMEOUT,
+        BatchedRenderOp, BUTTON_CORNER_RADIUS, KeyImage, KeyUpdate, PAGE_SWITCH_QUIET, PAGE_SWITCH_TIMEOUT,
         RenderBatch, RenderCommand, apply_rounded_corners, build_render_assets, collect_page,
         converted_image_cache_key, image_reports, normalize_button_image, plan_key_update,
     };
@@ -1481,6 +1607,44 @@ mod tests {
         assert_eq!(plan(Some(image_op(42)), Some(42)), KeyUpdate::Keep);
         assert_eq!(plan(None, Some(7)), KeyUpdate::Blank);
         assert_eq!(plan(None, None), KeyUpdate::Keep);
+    }
+
+    fn converted(hash: u64) -> KeyImage {
+        KeyImage {
+            hash,
+            data: Arc::new(vec![]),
+        }
+    }
+
+    #[test]
+    fn animation_frames_are_sent_once() {
+        let op = BatchedRenderOp::Converted(converted(5));
+
+        assert_eq!(plan_key_update(Some(&op), Some(5), false, false), KeyUpdate::Keep);
+        assert_eq!(plan_key_update(Some(&op), Some(4), false, false), KeyUpdate::Draw);
+        assert_eq!(plan_key_update(Some(&op), Some(5), false, true), KeyUpdate::Resend);
+    }
+
+    #[tokio::test]
+    async fn animation_frames_do_not_cut_the_page_short() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut batch = RenderBatch::default();
+        batch.apply(RenderCommand::ClearAll);
+        batch.apply(RenderCommand::ShowImage {
+            position: 0,
+            image: converted(5),
+        });
+        tokio::spawn(async move {
+            tokio::time::sleep(PAGE_SWITCH_QUIET + Duration::from_millis(50)).await;
+            tx.send(set_image(1, 7)).unwrap();
+            // Keep the channel open
+            tokio::time::sleep(PAGE_SWITCH_TIMEOUT).await;
+        });
+
+        collect_page(&mut rx, &mut batch).await;
+
+        assert_eq!(batch.ops[1], Some(image_op(7)));
+        assert!(!batch.await_page);
     }
 
     #[test]

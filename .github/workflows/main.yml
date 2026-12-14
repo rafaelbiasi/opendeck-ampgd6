@@ -33,7 +33,7 @@ jobs:
         run: |
           ID="st.lynx.plugins.opendeck-ampgd6.sdPlugin"
           mkdir -p build/$ID
-          cp -r assets build/$ID
+          cp -r assets propertyInspector build/$ID
           cp manifest.json build/$ID
           cp target/plugin-rpi/aarch64-unknown-linux-gnu/release/opendeck-ampgd6 \
              build/$ID/opendeck-ampgd6-linux

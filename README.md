@@ -31,6 +31,28 @@ Requires OpenDeck 2.5.0 or newer
 3. Linux: Download [udev rules](./40-opendeck-ampgd6.rules) and install them by copying into `/etc/udev/rules.d/` and running `sudo udevadm control --reload-rules`
 4. Unplug and plug again the device, restart OpenDeck
 
+## Actions
+
+The plugin adds these actions to the "Hardware" category:
+
+- **Previous Page** / **Next Page**: switch between pages, wrapping around at the ends
+- **Page Counter**: shows the current page, press it to go to the first one
+- **Sleep**: turns the screen off. Any key turns it back on and still does its thing, except for the sleep button itself
+- **Animated GIF**: plays a GIF from your computer on the key, and can run a command when the key is released
+
+### Pages
+
+Pages are the profiles named with just a number: `1`, `2`, `3` and so on. Other profiles stay out of the way. Without any numbered profile, every profile is a page, starting with `Default`. Place the buttons on each page, preferably on the same keys.
+
+Page switching needs OpenDeck's `--process-message` command line option, which older versions don't have. On Linux it is faster with `gdbus` installed (part of GLib).
+
+### Animated GIFs
+
+- Files up to 25 MB, 2048x2048 and 500 frames. Frames are limited to 10 per second, faster GIFs skip some of them
+- The firmware can lose key presses while it draws, so avoid many GIFs on the same page
+- The key always shows the GIF: no title, and no effect when pressed
+- The command runs in the system shell with your user's permissions. Check it before using a profile made by someone else
+
 ## Troubleshooting
 
 Set `OPENDECK_AMPGD6_LOG=debug` (or `trace`) in the environment OpenDeck runs in to get verbose plugin logs, including every raw button report.
@@ -76,3 +98,5 @@ This creates a separate archive, `build-rpi/opendeck-ampgd6-rpi.plugin.zip`.
 ## Acknowledgments
 
 This plugin is heavily based on work by contributors of [elgato-streamdeck](https://github.com/streamduck-org/elgato-streamdeck) crate
+
+The sleep and page buttons are based on [tboneishh/opendeck-ampgd6](https://github.com/tboneishh/opendeck-ampgd6), and the animated GIF on [Crisito87/opendeck-ampgd6](https://github.com/Crisito87/opendeck-ampgd6)
