@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### 🚀 Features
+
+- *(main)* Configurable log level through `OPENDECK_AMPGD6_LOG` (ported from ciscosweater/opendeck-ampgd6)
+- *(build)* Add the `package-rpi` recipe for Linux ARM64 (ported from shugotekitten/opendeck-ampgd6)
+
+### 🐛 Bug Fixes
+
+- *(device)* Send the keepalive on the 0060 revision too (tested by ElvenBless in ciscosweater/opendeck-ampgd6#1)
+- *(build)* Let the release builds run without a terminal
+
+### 📚 Documentation
+
+- Fix the Rev. 2 protocol version and remove the nonexistent `just prepare` step
+
 ## [0.2.6] - 2026-12-14
 
 ### 🐛 Bug Fixes

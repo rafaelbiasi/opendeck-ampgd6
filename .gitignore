@@ -1,6 +1,7 @@
 # Build output
 /target
 /build
+/build-rpi
 *.plugin.zip
 # Left behind by cargo-zigbuild
 /.intentionally-empty-file.o

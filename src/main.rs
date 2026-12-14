@@ -179,8 +179,13 @@ fn main() -> EventHandlerResult {
 }
 
 async fn run() -> EventHandlerResult {
+    let log_level = std::env::var("OPENDECK_AMPGD6_LOG")
+        .ok()
+        .and_then(|level| level.parse().ok())
+        .unwrap_or(simplelog::LevelFilter::Info);
+
     simplelog::TermLogger::init(
-        simplelog::LevelFilter::Info,
+        log_level,
         simplelog::Config::default(),
         simplelog::TerminalMode::Stdout,
         simplelog::ColorChoice::Never,
