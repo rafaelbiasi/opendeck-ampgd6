@@ -103,6 +103,7 @@ enum RenderCommand {
     },
     /// Sends every key again, whatever the device is believed to show
     Redraw,
+    SetBrightness(u8),
     /// Turns the display off. [`sleep`] keeps it that way until a key is pressed.
     Sleep,
 }
@@ -129,6 +130,7 @@ struct RenderBatch {
     await_page: bool,
     redraw: bool,
     sleep: bool,
+    brightness: Option<u8>,
 }
 
 /// An image in the format of the device
@@ -339,8 +341,18 @@ async fn keepalive_task(device: &Device, candidate: &CandidateDevice) {
     }
 }
 
-/// Sets brightness without interleaving with an image upload
+/// Sets the brightness. Goes through the renderer: the caller is an openaction handler,
+/// which would hold back every other event while it waits for the device.
 pub async fn set_brightness(
+    device: &Device,
+    device_id: &str,
+    brightness: u8,
+) -> Result<(), MirajazzError> {
+    enqueue_render_command(device, device_id, RenderCommand::SetBrightness(brightness)).await
+}
+
+/// Writes the brightness without interleaving with an image upload
+async fn write_brightness(
     device: &Device,
     device_id: &str,
     brightness: u8,
@@ -352,7 +364,7 @@ pub async fn set_brightness(
         // Applied on wake up
         return Ok(());
     }
-    device.set_brightness(brightness).await
+    with_write_timeout("brightness", device.set_brightness(brightness)).await
 }
 
 /// Handles errors, returning true if should continue, returning false if an error is fatal
@@ -1035,6 +1047,7 @@ impl RenderBatch {
                 self.set(position, BatchedRenderOp::Converted(image));
             }
             RenderCommand::Redraw => self.redraw = true,
+            RenderCommand::SetBrightness(brightness) => self.brightness = Some(brightness),
             RenderCommand::Sleep => self.sleep = true,
         }
     }
@@ -1391,7 +1404,14 @@ async fn render_worker(
 
         let turn_off = std::mem::take(&mut batch.sleep);
 
-        let result = if sleep::is_asleep(&device_id) {
+        let brightness_result = match batch.brightness.take() {
+            Some(brightness) => write_brightness(&device, &device_id, brightness).await,
+            None => Ok(()),
+        };
+
+        let result = if let Err(err) = brightness_result {
+            Err(err)
+        } else if sleep::is_asleep(&device_id) {
             // A USB reset and the system waking up ask for a redraw, and may have turned
             // the display on
             if std::mem::take(&mut batch.redraw) || turn_off {
@@ -1623,6 +1643,15 @@ mod tests {
         assert_eq!(plan_key_update(Some(&op), Some(5), false, false), KeyUpdate::Keep);
         assert_eq!(plan_key_update(Some(&op), Some(4), false, false), KeyUpdate::Draw);
         assert_eq!(plan_key_update(Some(&op), Some(5), false, true), KeyUpdate::Resend);
+    }
+
+    #[test]
+    fn latest_brightness_wins() {
+        let mut batch = RenderBatch::default();
+        batch.apply(RenderCommand::SetBrightness(0));
+        batch.apply(RenderCommand::SetBrightness(70));
+
+        assert_eq!(batch.brightness, Some(70));
     }
 
     #[tokio::test]
