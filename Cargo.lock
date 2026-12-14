@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "opendeck-ampgd6"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ahash",
  "async-hid",

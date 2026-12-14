@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.5.1] - 2026-12-14
+
+### 🐛 Bug Fixes
+
+- *(device)* Limit the images per second, so the keys keep working with a GIF and other animations on the same page. Animated keys take turns
+- *(device)* Send brightness changes through the renderer, with a timeout
+- *(device)* Store the device before registering it, so its first events aren't lost
+- *(watcher)* Keep detecting devices after a hotplug failure
+- *(watchdog)* Keep following the system log if `journalctl` stops. Linux only
+- *(log)* Leave the image data out of the debug log
+
+### ⚡ Performance
+
+- *(gif)* Pause GIFs while the brightness is zero
+- *(gif)* Decode a GIF once for all of its keys
+- *(device)* Convert the black image only once
+
+### 💼 Other
+
+- *(build)* Run the builds as the current user, so root doesn't own `target/`
+
+### ⚙️ Miscellaneous Tasks
+
+- Run the tests and clippy on every pull request
+
 ## [0.5.0] - 2026-12-14
 
 ### 🚀 Features
