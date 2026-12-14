@@ -1,12 +1,30 @@
-name: Build for Raspberry Pi
+name: Test and build for Raspberry Pi
 
 on:
   push:
-    branches: [fix-icons]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets
+
   build-rpi:
     runs-on: ubuntu-latest
 
