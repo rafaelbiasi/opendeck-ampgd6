@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### 🚀 Features
+
+- *(device)* Reset the USB device when its key input breaks, instead of requiring a replug. Linux only (based on tboneishh/opendeck-ampgd6)
+
 ## [0.3.0] - 2026-12-14
 
 ### 🚀 Features

@@ -574,9 +574,11 @@ name = "opendeck-ampgd6"
 version = "0.3.0"
 dependencies = [
  "ahash",
+ "async-hid",
  "data-url",
  "futures-lite",
  "image",
+ "libc",
  "log",
  "lru",
  "mirajazz",

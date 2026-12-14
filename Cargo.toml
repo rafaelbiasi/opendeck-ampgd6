@@ -16,6 +16,10 @@ simplelog = "0.12.2"
 tokio = { version = "1.44.2", features = ["full"] }
 tokio-util = { version = "0.7.15", features = ["full"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+async-hid = { version = "0.4.4", default-features = false, features = ["tokio"] }
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

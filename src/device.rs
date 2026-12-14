@@ -18,13 +18,13 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, mpsc},
+    sync::{Mutex, Notify, mpsc},
     task::spawn_blocking,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    DEVICES, TOKENS, TRACKER,
+    DEVICES, TOKENS, TRACKER, input_watchdog,
     inputs::{apply_input_event, decode_input_report, ignore_process_input, opendeck_to_device},
     mappings::{
         COL_COUNT, CandidateDevice, ENCODER_COUNT, KEY_COUNT, Kind, ROW_COUNT,
@@ -62,7 +62,7 @@ static DEVICE_RENDERERS: LazyLock<Mutex<HashMap<String, Arc<DeviceRenderHandle>>
 static DEVICE_IO_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<DeviceIo>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-struct DeviceIo {
+pub struct DeviceIo {
     /// Last requested brightness, restored when the system wakes up
     brightness: u8,
 }
@@ -75,7 +75,7 @@ impl Default for DeviceIo {
     }
 }
 
-async fn device_io_lock(device_id: &str) -> Arc<Mutex<DeviceIo>> {
+pub async fn device_io_lock(device_id: &str) -> Arc<Mutex<DeviceIo>> {
     DEVICE_IO_LOCKS
         .lock()
         .await
@@ -263,8 +263,11 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
         .await
         .insert(candidate.id.clone(), device.clone());
 
+    let input_reset = Notify::new();
+
     tokio::select! {
-        _ = device_events_task(&candidate) => {},
+        _ = device_events_task(&candidate, &input_reset) => {},
+        _ = input_watchdog::run(&device, &candidate.id, &candidate.dev, &input_reset) => {},
         _ = keepalive_task(&device, &candidate) => {},
         _ = token.cancelled() => {}
     };
@@ -393,7 +396,10 @@ pub async fn connect(candidate: &CandidateDevice) -> Result<Device, MirajazzErro
 }
 
 /// Handles events from device to OpenDeck
-async fn device_events_task(candidate: &CandidateDevice) -> Result<(), MirajazzError> {
+async fn device_events_task(
+    candidate: &CandidateDevice,
+    input_reset: &Notify,
+) -> Result<(), MirajazzError> {
     log::info!("Connecting to {} for incoming events", candidate.id);
 
     let device = DEVICES.read().await.get(&candidate.id).cloned();
@@ -424,8 +430,20 @@ async fn device_events_task(candidate: &CandidateDevice) -> Result<(), MirajazzE
     loop {
         log::debug!("Reading updates...");
 
-        let report = match tokio::time::timeout(HID_READ_TIMEOUT, reader.raw_read_data(512)).await
-        {
+        let read = tokio::select! {
+            read = tokio::time::timeout(HID_READ_TIMEOUT, reader.raw_read_data(512)) => read,
+            _ = input_reset.notified() => {
+                release_all_pressed(
+                    &mut pressed_buttons,
+                    &mut pressed_since,
+                    &event_tx,
+                    "usb_reset",
+                );
+                continue;
+            }
+        };
+
+        let report = match read {
             Ok(Ok(report)) => report,
             Ok(Err(e)) => {
                 // HID read error — release all pressed buttons to avoid stuck state
@@ -1338,7 +1356,7 @@ async fn render_worker(
     remove_renderer_handle(&device_id, &handle).await;
 }
 
-/// Restores the display after the system wakes up: the device may have lost its images
+/// Restores the display after the system wakes up or a USB reset: the device may have lost its images
 /// without disconnecting, and unchanged images are otherwise never sent again.
 pub async fn redraw(device: &Device, device_id: &str) -> Result<(), MirajazzError> {
     enqueue_render_command(device, device_id, RenderCommand::Redraw).await

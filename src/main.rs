@@ -18,6 +18,7 @@ use tokio::signal::unix::{SignalKind, signal};
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod device;
+mod input_watchdog;
 mod inputs;
 mod mappings;
 mod parent_watchdog;
