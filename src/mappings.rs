@@ -29,11 +29,10 @@ pub const QUERIES: [DeviceQuery; 2] = [AMPGD6_QUERY, AMPGD6REV2_QUERY];
 
 /// Returns correct image format for device kind and key
 pub fn get_image_format_for_key(kind: &Kind, _key: u8) -> ImageFormat {
-    // AMPGD6 doesn't need rotation or mirroring - images are displayed normally
-    let size = if kind.protocol_version() == 1 {
-        (100, 100)
-    } else {
-        (100, 100)
+    // Measured on real hardware: the firmware crops larger images, smaller ones leave a gap
+    let size = match kind {
+        Kind::AMPGD6 => (100, 100),
+        Kind::AMPGD6REV2 => (112, 112),
     };
 
     ImageFormat {
@@ -73,19 +72,6 @@ impl Kind {
         }
     }
 
-    pub fn image_format(&self, _key: u8) -> ImageFormat {
-        // Larger frames get cropped by the device firmware.
-        // Keep the conservative size and let the renderer center the source image.
-        let size = (100, 100);
-
-        ImageFormat {
-            mode: ImageMode::JPEG,
-            size,
-            rotation: ImageRotation::Rot180,
-            mirror: ImageMirroring::None,
-        }
-    }
-
     pub fn supports_brightness(&self) -> bool {
         match self {
             Self::AMPGD6 => true,
@@ -122,4 +108,18 @@ pub struct CandidateDevice {
     pub id: String,
     pub dev: HidDeviceInfo,
     pub kind: Kind,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, get_image_format_for_key};
+
+    #[test]
+    fn image_size_matches_each_revision() {
+        assert_eq!(get_image_format_for_key(&Kind::AMPGD6, 0).size, (100, 100));
+        assert_eq!(
+            get_image_format_for_key(&Kind::AMPGD6REV2, 0).size,
+            (112, 112)
+        );
+    }
 }
