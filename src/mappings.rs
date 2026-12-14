@@ -81,7 +81,9 @@ impl Kind {
 
     pub fn supports_keepalive(&self) -> bool {
         match self {
-            Self::AMPGD6 => false,
+            // The D6 sleeps when idle and swallows the first press while waking up.
+            Self::AMPGD6 => true,
+            // Not tested on this revision yet.
             Self::AMPGD6REV2 => false,
         }
     }

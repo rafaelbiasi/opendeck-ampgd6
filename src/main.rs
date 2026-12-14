@@ -1,4 +1,4 @@
-use device::{handle_error, handle_set_image, shutdown_renderers};
+use device::{handle_error, handle_set_image, set_brightness, shutdown_renderers};
 use mirajazz::{device::Device, error::MirajazzError};
 use openaction::*;
 use std::{
@@ -97,7 +97,7 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
         let device = DEVICES.read().await.get(&event.device).cloned();
 
         if let Some(device) = device {
-            if let Err(err) = device.set_brightness(event.brightness).await {
+            if let Err(err) = set_brightness(device.as_ref(), &id, event.brightness).await {
                 report_error(id, err);
             }
         } else {
