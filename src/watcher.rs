@@ -6,6 +6,7 @@ use mirajazz::{
 };
 use openaction::OUTBOUND_EVENT_MANAGER;
 use std::time::Duration;
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -13,6 +14,10 @@ use crate::{
     device::{cleanup_device_state, device_task},
     mappings::{CandidateDevice, DEVICE_NAMESPACE, Kind, QUERIES},
 };
+
+/// How often to re-check the HID bus. The watcher only reports hotplug events, and a
+/// device can come back (suspend/resume, hub reset) without one.
+const RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 
 fn get_device_id(dev: &HidDeviceInfo) -> Option<String> {
     let kind = Kind::from_vid_pid(dev.vendor_id, dev.product_id)?;
@@ -45,7 +50,7 @@ fn device_info_to_candidate(dev: HidDeviceInfo) -> Option<CandidateDevice> {
 
 /// Returns devices that matches known pid/vid pairs
 async fn get_candidates() -> Result<Vec<CandidateDevice>, MirajazzError> {
-    log::info!("Looking for candidate devices");
+    log::debug!("Looking for candidate devices");
 
     let mut candidates: Vec<CandidateDevice> = Vec::new();
 
@@ -60,12 +65,33 @@ async fn get_candidates() -> Result<Vec<CandidateDevice>, MirajazzError> {
     Ok(candidates)
 }
 
+/// Starts a device task unless one is already running for this device.
+async fn ensure_device_task(candidate: CandidateDevice) {
+    if DEVICES.read().await.contains_key(&candidate.id) {
+        return;
+    }
+
+    let token = CancellationToken::new();
+
+    // Check and insert under a single write lock, so two scans or events for the
+    // same device can't both start a task.
+    {
+        let mut tokens = TOKENS.write().await;
+        if tokens.contains_key(&candidate.id) {
+            return;
+        }
+        tokens.insert(candidate.id.clone(), token.clone());
+    }
+
+    log::info!("New candidate {:#?}", candidate);
+    TRACKER.spawn(device_task(candidate, token));
+}
+
 pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError> {
     // Retry initial scan with exponential backoff in case the HID subsystem
     // is not yet available (e.g. plugin starts before udev settles).
     let candidates = {
         let mut delay = Duration::from_secs(1);
-        let mut last_err = MirajazzError::DeviceNotFoundError;
         let mut found = None;
         for attempt in 1..=3 {
             match get_candidates().await {
@@ -80,7 +106,6 @@ pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError>
                         e,
                         delay
                     );
-                    last_err = e;
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {},
                         _ = token.cancelled() => return Ok(()),
@@ -91,33 +116,48 @@ pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError>
         }
         match found {
             Some(c) => c,
-            None => return Err(last_err),
+            None => {
+                log::error!("Initial device scan failed, relying on the periodic rescan");
+                Vec::new()
+            }
         }
     };
 
     log::info!("Looking for connected devices");
 
     for candidate in candidates {
-        log::info!("New candidate {:#?}", candidate);
-
-        let token = CancellationToken::new();
-
-        TOKENS
-            .write()
-            .await
-            .insert(candidate.id.clone(), token.clone());
-
-        TRACKER.spawn(device_task(candidate, token));
+        ensure_device_task(candidate).await;
     }
 
     let mut watcher = DeviceWatcher::new();
-    let mut watcher_stream = watcher.watch(&QUERIES).await?;
+    let mut watcher_stream = match watcher.watch(&QUERIES).await {
+        Ok(stream) => {
+            log::info!("Watcher is ready");
+            stream.boxed()
+        }
+        Err(err) => {
+            log::warn!("Hotplug events unavailable, relying on the periodic rescan: {}", err);
+            futures_lite::stream::pending().boxed()
+        }
+    };
 
-    log::info!("Watcher is ready");
+    let mut rescan = tokio::time::interval(RESCAN_INTERVAL);
+    rescan.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         let ev = tokio::select! {
             v = watcher_stream.next() => v,
+            _ = rescan.tick() => {
+                match get_candidates().await {
+                    Ok(candidates) => {
+                        for candidate in candidates {
+                            ensure_device_task(candidate).await;
+                        }
+                    }
+                    Err(err) => log::warn!("Device rescan failed: {}", err),
+                }
+                continue;
+            }
             _ = token.cancelled() => None
         };
 
@@ -127,31 +167,7 @@ pub async fn watcher_task(token: CancellationToken) -> Result<(), MirajazzError>
             match ev {
                 DeviceLifecycleEvent::Connected(info) => {
                     if let Some(candidate) = device_info_to_candidate(info) {
-                        // Atomically check+insert under a single write lock
-                        // to prevent a race where two Connected events for the
-                        // same device_id both pass the check.
-                        {
-                            let devices = DEVICES.read().await;
-                            if devices.contains_key(&candidate.id) {
-                                continue;
-                            }
-                        }
-
-                        let token = CancellationToken::new();
-
-                        // Use a single write lock for TOKENS to insert atomically
-                        {
-                            let mut tokens = TOKENS.write().await;
-                            if tokens.contains_key(&candidate.id) {
-                                // Another task already claimed this device
-                                continue;
-                            }
-                            tokens.insert(candidate.id.clone(), token.clone());
-                        }
-
-                        log::debug!("Spawning task for new device: {:?}", candidate);
-                        TRACKER.spawn(device_task(candidate, token));
-                        log::debug!("Spawned");
+                        ensure_device_task(candidate).await;
                     }
                 }
                 DeviceLifecycleEvent::Disconnected(info) => {

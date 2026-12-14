@@ -1,5 +1,5 @@
 use device::{handle_error, handle_set_image, shutdown_renderers};
-use mirajazz::device::Device;
+use mirajazz::{device::Device, error::MirajazzError};
 use openaction::*;
 use std::{
     collections::HashMap,
@@ -20,6 +20,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 mod device;
 mod inputs;
 mod mappings;
+mod parent_watchdog;
 mod watcher;
 
 pub static DEVICES: LazyLock<RwLock<HashMap<String, Arc<Device>>>> =
@@ -27,6 +28,15 @@ pub static DEVICES: LazyLock<RwLock<HashMap<String, Arc<Device>>>> =
 pub static TOKENS: LazyLock<RwLock<HashMap<String, CancellationToken>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 pub static TRACKER: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
+
+/// Handles a device error from an event handler. openaction holds the outbound
+/// manager lock while a handler runs and `handle_error` needs that same lock, so
+/// awaiting it in the handler would deadlock the whole plugin.
+fn report_error(id: String, err: MirajazzError) {
+    TRACKER.spawn(async move {
+        handle_error(&id, err).await;
+    });
+}
 
 struct GlobalEventHandler {}
 impl openaction::GlobalEventHandler for GlobalEventHandler {
@@ -66,7 +76,7 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
 
         if let Some(device) = device {
             if let Err(err) = handle_set_image(device.as_ref(), event).await {
-                handle_error(&id, err).await;
+                report_error(id, err);
             }
         } else {
             log::error!("Received event for unknown device: {}", event.device);
@@ -88,7 +98,7 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
 
         if let Some(device) = device {
             if let Err(err) = device.set_brightness(event.brightness).await {
-                handle_error(&id, err).await;
+                report_error(id, err);
             }
         } else {
             log::error!("Received event for unknown device: {}", event.device);
@@ -145,6 +155,9 @@ async fn main() -> EventHandlerResult {
         simplelog::ColorChoice::Never,
     )
     .unwrap_or_else(|err| eprintln!("Failed to initialize logger: {err}"));
+
+    // Leave no orphan behind if OpenDeck dies without closing the socket.
+    parent_watchdog::spawn();
 
     let result = tokio::select! {
         result = connect() => result,

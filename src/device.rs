@@ -43,6 +43,10 @@ const LARGE_BATCH_WRITE_DELAY: Duration = Duration::from_millis(1);
 const LARGE_BATCH_THRESHOLD: usize = 5;
 const RENDER_CHANNEL_CAPACITY: usize = 64;
 const USB_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// A device can be temporarily unavailable while the host starts (another process
+// still holds it, USB enumeration is late, ...), so keep retrying.
+const INIT_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_INIT_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 static DEVICE_RENDERERS: LazyLock<Mutex<HashMap<String, Arc<DeviceRenderHandle>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -83,6 +87,49 @@ struct ConvertedImageCacheKey {
     mirror: u8,
 }
 
+/// Connects to a device and brings it to a known state
+async fn init_device(candidate: &CandidateDevice) -> Result<Device, MirajazzError> {
+    log::info!("Connecting to device...");
+    let device = connect(candidate).await?;
+    log::info!("Device connected successfully");
+
+    if candidate.kind.supports_brightness() {
+        log::info!("Setting brightness...");
+        if let Err(e) = device.set_brightness(50).await {
+            log::warn!(
+                "Failed to set brightness (this may be normal for this device): {}",
+                e
+            );
+        } else {
+            log::info!("Brightness set successfully");
+        }
+    }
+
+    log::info!("Clearing all button images...");
+    if let Err(e) = clear_all_button_images_for_kind(&device, &candidate.id, &candidate.kind).await
+    {
+        log::warn!(
+            "Failed to clear all button images during init for device {}: {}",
+            candidate.id,
+            e
+        );
+    } else {
+        log::info!("Button images cleared successfully");
+    }
+
+    log::info!("Flushing device...");
+    if let Err(e) = device.flush().await {
+        log::warn!(
+            "Failed to flush device (this may be normal for this device): {}",
+            e
+        );
+    } else {
+        log::info!("Device flushed successfully");
+    }
+
+    Ok(device)
+}
+
 /// Initializes a device and listens for events
 pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
     log::info!("Running device task for {:?}", candidate);
@@ -96,63 +143,38 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
         log::debug!("Keepalive is disabled for {}", candidate.id);
     }
 
-    let device = async {
-        log::info!("Connecting to device...");
-        let device = connect(&candidate).await?;
-        log::info!("Device connected successfully");
+    let mut retry_delay = INIT_RETRY_DELAY;
+    let device = loop {
+        // Biased so a cancelled task never starts another connection attempt.
+        let attempt = tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            result = init_device(&candidate) => Some(result),
+        };
 
-        if candidate.kind.supports_brightness() {
-        log::info!("Setting brightness...");
-        if let Err(e) = device.set_brightness(50).await {
-            log::warn!(
-                "Failed to set brightness (this may be normal for this device): {}",
-                e
-
+        match attempt {
+            Some(Ok(device)) => break device,
+            Some(Err(err)) => {
+                // Do not call handle_error here: it cancels this task's own token and
+                // deregisters a device that was never registered.
+                log::error!(
+                    "Failed to initialize device {}: {}. Retrying in {:?}",
+                    candidate.id,
+                    err,
+                    retry_delay
                 );
-            } else {
-                log::info!("Brightness set successfully");
+            }
+            None => {
+                log::info!("Device task cancelled before {} connected", candidate.id);
+                return;
             }
         }
 
-        log::info!("Clearing all button images...");
-        if let Err(e) =
-            clear_all_button_images_for_kind(&device, &candidate.id, &candidate.kind).await
-        {    log::warn!(
-                "Failed to clear all button images during init for device {}: {}",
-               candidate.id, e
-
-            );
-        } else {
-            log::info!("Button images cleared successfully");
+        tokio::select! {
+            _ = tokio::time::sleep(retry_delay) => {}
+            _ = token.cancelled() => {}
         }
-
-        log::info!("Flushing device...");
-        if let Err(e) = device.flush().await {
-            log::warn!(
-                "Failed to flush device (this may be normal for this device): {}",
-                e
-
-            );
-        } else {
-            log::info!("Device flushed successfully");
-        }
-
-        Ok(device)
-    }
-    .await;
-
-    let device: Device = match device {
-        Ok(device) => device,
-        Err(err) => {
-            handle_error(&candidate.id, err).await;
-
-            log::error!(
-                "Had error during device init, finishing device task: {:?}",
-                candidate
-            );
-
-            return;
-        }
+        retry_delay = (retry_delay * 2).min(MAX_INIT_RETRY_DELAY);
     };
 
     log::info!("Registering device {}", candidate.id);
@@ -180,13 +202,18 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
             candidate.id
         );
         device.shutdown().await.ok();
+        // Release the claim on this device so the periodic rescan can try again.
+        if !token.is_cancelled() {
+            cleanup_device_state(&candidate.id).await;
+        }
         return;
     }
 
+    let device = Arc::new(device);
     DEVICES
         .write()
         .await
-        .insert(candidate.id.clone(), Arc::new(device));
+        .insert(candidate.id.clone(), device.clone());
 
     tokio::select! {
         _ = device_events_task(&candidate) => {},
@@ -195,8 +222,21 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
 
     log::info!("Shutting down device {:?}", candidate);
 
-    if let Some(device) = DEVICES.read().await.get(&candidate.id).cloned() {
-        device.shutdown().await.ok();
+    device.shutdown().await.ok();
+
+    // If the device was unplugged while it was still initializing, the cleanup ran
+    // before the insert above. A leftover entry would block every later rescan.
+    {
+        let mut devices = DEVICES.write().await;
+        if devices
+            .get(&candidate.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &device))
+        {
+            devices.remove(&candidate.id);
+        }
+    }
+    if !token.is_cancelled() {
+        cleanup_device_state(&candidate.id).await;
     }
 
     log::info!("Device task finished for {:?}", candidate);
