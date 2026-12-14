@@ -1,4 +1,4 @@
-use device::{handle_error, handle_set_image, set_brightness, shutdown_renderers};
+use device::{handle_error, handle_set_image, redraw, set_brightness, shutdown_renderers};
 use mirajazz::{device::Device, error::MirajazzError};
 use openaction::*;
 use std::{
@@ -102,6 +102,24 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
             }
         } else {
             log::error!("Received event for unknown device: {}", event.device);
+        }
+
+        Ok(())
+    }
+
+    async fn system_did_wake_up(
+        &self,
+        _event: SystemDidWakeUpEvent,
+        _outbound: &mut OutboundEventManager,
+    ) -> EventHandlerResult {
+        log::info!("System woke up, redrawing devices");
+
+        let devices = DEVICES.read().await.clone();
+
+        for (id, device) in devices {
+            if let Err(err) = redraw(device.as_ref(), &id).await {
+                report_error(id, err);
+            }
         }
 
         Ok(())

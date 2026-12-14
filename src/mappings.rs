@@ -63,6 +63,12 @@ impl Kind {
             Self::AMPGD6REV2 => 2,
         }
     }
+
+    /// Size of the HID output reports, without the report ID. Same rule as mirajazz.
+    pub fn packet_size(&self) -> usize {
+        if self.protocol_version() >= 2 { 1024 } else { 512 }
+    }
+
     /// There is no point relying on manufacturer/device names reported by the USB stack,
     /// so we return custom names for all the kinds of devices
     pub fn human_name(&self) -> &'static str {
