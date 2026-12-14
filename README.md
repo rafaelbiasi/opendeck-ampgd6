@@ -35,6 +35,13 @@ Requires OpenDeck 2.5.0 or newer
 
 Set `OPENDECK_AMPGD6_LOG=debug` (or `trace`) in the environment OpenDeck runs in to get verbose plugin logs, including every raw button report.
 
+### Keys stop working until a replug (Linux)
+
+Pressing keys while the screen is being drawn can break the key input of the D6. The plugin notices it in the kernel log and resets the USB device by itself. This needs:
+
+- `journalctl`, with permission to read the kernel log. If the plugin log says that it is not readable, run `sudo usermod -aG systemd-journal $USER` and log in again
+- The [udev rules](./40-opendeck-ampgd6.rules)
+
 ## Device specifications
 
 - Layout: 3 rows × 5 columns (15 buttons)
