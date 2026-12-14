@@ -70,7 +70,14 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
         event: SetImageEvent,
         _outbound: &mut OutboundEventManager,
     ) -> EventHandlerResult {
-        log::debug!("Asked to set image: {:#?}", event);
+        // Without the image itself, which is a long data URL
+        log::debug!(
+            "Asked to set image: device={}, controller={:?}, position={:?}, image_len={:?}",
+            event.device,
+            event.controller,
+            event.position,
+            event.image.as_ref().map(String::len)
+        );
 
         // Skip knobs images
         if event.controller == Some("Encoder".to_string()) {
