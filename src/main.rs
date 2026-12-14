@@ -146,8 +146,21 @@ async fn sigterm() -> EventHandlerResult {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> EventHandlerResult {
+/// Windows cancels a pending overlapped read when the thread that issued it exits.
+/// mirajazz's image conversion uses `block_in_place`, which turns worker threads into
+/// blocking threads that tokio stops after 10s idle, aborting the HID read with
+/// ERROR_OPERATION_ABORTED. Keep those threads alive; the pool reuses them.
+const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60 * 60 * 24 * 365);
+
+fn main() -> EventHandlerResult {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_keep_alive(THREAD_KEEP_ALIVE)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> EventHandlerResult {
     simplelog::TermLogger::init(
         simplelog::LevelFilter::Info,
         simplelog::Config::default(),
