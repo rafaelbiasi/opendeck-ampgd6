@@ -245,54 +245,18 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
         io_lock.lock().await.brightness = DEFAULT_BRIGHTNESS;
     }
 
-    log::info!("Registering device {}", candidate.id);
-    let mut registered = false;
-    if let Some(outbound) = OUTBOUND_EVENT_MANAGER.lock().await.as_mut() {
-        match outbound
-            .register_device(
-                candidate.id.clone(),
-                candidate.kind.human_name().to_string(),
-                ROW_COUNT as u8,
-                COL_COUNT as u8,
-                ENCODER_COUNT as u8,
-                0,
-            )
-            .await
-        {
-            Ok(()) => registered = true,
-            Err(err) => log::warn!("Failed to register device {}: {}", candidate.id, err),
-        }
-    }
-
-    if !registered {
-        log::error!(
-            "Device {} could not be registered with OpenDeck, aborting device task",
-            candidate.id
-        );
-        device.shutdown().await.ok();
-        // Release the claim on this device so the periodic rescan can try again.
-        if !token.is_cancelled() {
-            cleanup_device_state(&candidate.id).await;
-        }
-        return;
-    }
-
     sleep::forget(&candidate.id);
 
+    // Before the registration: OpenDeck answers it with the images right away
     let device = Arc::new(device);
     DEVICES
         .write()
         .await
         .insert(candidate.id.clone(), device.clone());
 
-    let input_reset = Notify::new();
-
-    tokio::select! {
-        _ = device_events_task(&candidate, &input_reset) => {},
-        _ = input_watchdog::run(&device, &candidate.id, &candidate.dev, &input_reset) => {},
-        _ = keepalive_task(&device, &candidate) => {},
-        _ = token.cancelled() => {}
-    };
+    if register(&candidate, &token).await {
+        run_device(&device, &candidate, &token).await;
+    }
 
     log::info!("Shutting down device {:?}", candidate);
 
@@ -318,6 +282,51 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
     }
 
     log::info!("Device task finished for {:?}", candidate);
+}
+
+/// Registers a device with OpenDeck, unless its task was cancelled
+async fn register(candidate: &CandidateDevice, token: &CancellationToken) -> bool {
+    log::info!("Registering device {}", candidate.id);
+    let mut manager = OUTBOUND_EVENT_MANAGER.lock().await;
+
+    // A disconnected device is deregistered after the cancellation, with the same lock.
+    // Registering it later than that would leave it in OpenDeck for good.
+    if token.is_cancelled() {
+        log::info!("Device {} is gone before its registration", candidate.id);
+        return false;
+    }
+
+    let Some(outbound) = manager.as_mut() else {
+        log::error!("Not connected to OpenDeck, can't register {}", candidate.id);
+        return false;
+    };
+
+    let result = outbound
+        .register_device(
+            candidate.id.clone(),
+            candidate.kind.human_name().to_string(),
+            ROW_COUNT as u8,
+            COL_COUNT as u8,
+            ENCODER_COUNT as u8,
+            0,
+        )
+        .await;
+    if let Err(err) = &result {
+        log::error!("Failed to register device {}: {}", candidate.id, err);
+    }
+    result.is_ok()
+}
+
+/// Serves a registered device until it fails or its task is cancelled
+async fn run_device(device: &Device, candidate: &CandidateDevice, token: &CancellationToken) {
+    let input_reset = Notify::new();
+
+    tokio::select! {
+        _ = device_events_task(candidate, &input_reset) => {},
+        _ = input_watchdog::run(device, &candidate.id, &candidate.dev, &input_reset) => {},
+        _ = keepalive_task(device, candidate) => {},
+        _ = token.cancelled() => {}
+    };
 }
 
 /// Sends a periodic heartbeat so the firmware does not go to sleep. Never returns.
