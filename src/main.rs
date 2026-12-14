@@ -1,13 +1,21 @@
-use device::{handle_error, handle_set_image};
+use device::{handle_error, handle_set_image, shutdown_renderers};
 use mirajazz::device::Device;
 use openaction::*;
-use std::{collections::HashMap, sync::Arc, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use tokio::sync::RwLock;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use watcher::watcher_task;
 
 #[cfg(not(target_os = "windows"))]
 use tokio::signal::unix::{SignalKind, signal};
+
+/// Upper bound for a clean exit. Longer than a single USB write timeout, so an
+/// in-flight write can finish, but a stuck device can't keep the process alive.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod device;
 mod inputs;
@@ -99,6 +107,9 @@ async fn shutdown() {
     for (_, token) in tokens.iter() {
         token.cancel();
     }
+    drop(tokens);
+
+    shutdown_renderers().await;
 }
 
 async fn connect() -> EventHandlerResult {
@@ -147,7 +158,13 @@ async fn main() -> EventHandlerResult {
     log::info!("Waiting for tasks to finish");
 
     TRACKER.close();
-    TRACKER.wait().await;
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, TRACKER.wait())
+        .await
+        .is_err()
+    {
+        log::warn!("Tasks did not finish in {:?}, exiting anyway", SHUTDOWN_TIMEOUT);
+        std::process::exit(1);
+    }
 
     log::info!("Tasks are finished, exiting now");
 

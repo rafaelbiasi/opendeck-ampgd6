@@ -238,6 +238,14 @@ pub async fn cleanup_device_state(id: &str) {
     }
 }
 
+/// Stops every render worker. Workers own a sender to their own queue, so they never
+/// finish on their own and would keep `TRACKER.wait()` blocked on shutdown.
+pub async fn shutdown_renderers() {
+    for (_, renderer) in DEVICE_RENDERERS.lock().await.drain() {
+        renderer.shutdown_token.cancel();
+    }
+}
+
 pub async fn connect(candidate: &CandidateDevice) -> Result<Device, MirajazzError> {
     let result = Device::connect(
         &candidate.dev,
@@ -1191,19 +1199,50 @@ pub async fn handle_set_image(device: &Device, evt: SetImageEvent) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use image::{DynamicImage, GenericImageView, ImageBuffer, Rgb};
     use mirajazz::types::{ImageMirroring, ImageMode, ImageRotation};
 
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
     use crate::mappings::{KEY_COUNT, Kind};
 
     use super::{
+        DEVICE_RENDERERS, DeviceRenderHandle, RENDER_CHANNEL_CAPACITY, render_worker,
+        shutdown_renderers,
         BatchedRenderOp, BUTTON_CORNER_RADIUS, CLEAR_ALL_BATCH_WINDOW, IMAGE_BATCH_WINDOW,
         RenderCommand, apply_render_command_to_batch, batch_contains_image_updates,
         build_render_assets, converted_image_cache_key, empty_render_batch,
         follow_up_batch_window, normalize_button_image, should_apply_clear, should_apply_image,
     };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_stops_render_workers() {
+        let (command_tx, command_rx) = mpsc::channel(RENDER_CHANNEL_CAPACITY);
+        let handle = Arc::new(DeviceRenderHandle {
+            command_tx,
+            shutdown_token: CancellationToken::new(),
+        });
+        DEVICE_RENDERERS
+            .lock()
+            .await
+            .insert("test-device".to_string(), handle.clone());
+        let worker = tokio::spawn(render_worker(
+            "test-device".to_string(),
+            Kind::AMPGD6,
+            handle,
+            command_rx,
+        ));
+
+        shutdown_renderers().await;
+
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("render worker did not stop")
+            .unwrap();
+    }
 
     #[test]
     fn duplicate_applied_image_is_skipped() {
