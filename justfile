@@ -1,4 +1,7 @@
 id := "st.lynx.plugins.opendeck-ampgd6.sdPlugin"
+image := "ghcr.io/rust-cross/cargo-zigbuild:sha-eba2d7e"
+# As the current user, so root doesn't end up owning target/
+docker := "docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v $(pwd):/io -w /io " + image
 
 release: bump package tag
 
@@ -25,16 +28,17 @@ tag next=`git cliff --bumped-version`:
     git tag "{{next}}"
 
 build-linux:
-    docker run --rm -v $(pwd):/io -w /io ghcr.io/rust-cross/cargo-zigbuild:sha-eba2d7e cargo zigbuild --release --target x86_64-unknown-linux-gnu --target-dir target/plugin-linux
+    {{docker}} cargo zigbuild --release --target x86_64-unknown-linux-gnu --target-dir target/plugin-linux
 
 build-mac:
-    docker run --rm -v $(pwd):/io -w /io ghcr.io/rust-cross/cargo-zigbuild:sha-eba2d7e cargo zigbuild --release --target universal2-apple-darwin --target-dir target/plugin-mac
+    {{docker}} cargo zigbuild --release --target universal2-apple-darwin --target-dir target/plugin-mac
 
+# Only the installation of mingw-w64 needs root
 build-win:
-    docker run --rm -v $(pwd):/io -w /io ghcr.io/rust-cross/cargo-zigbuild:sha-eba2d7e sh -c "apt-get update -qq && apt-get install -y -qq mingw-w64 > /dev/null 2>&1 && cargo zigbuild --release --target x86_64-pc-windows-gnu --target-dir target/plugin-win"
+    docker run --rm -e HOME=/tmp -v $(pwd):/io -w /io {{image}} sh -c "apt-get update -qq && apt-get install -y -qq mingw-w64 > /dev/null 2>&1 && setpriv --reuid=$(id -u) --regid=$(id -g) --clear-groups cargo zigbuild --release --target x86_64-pc-windows-gnu --target-dir target/plugin-win"
 
 clean:
-    sudo rm -rf target/
+    rm -rf target/
 
 collect:
     rm -rf build
@@ -54,7 +58,7 @@ zip:
 package-rpi: build-rpi collect-rpi zip-rpi
 
 build-rpi:
-    docker run --rm -v $(pwd):/io -w /io ghcr.io/rust-cross/cargo-zigbuild:sha-eba2d7e cargo zigbuild --release --target aarch64-unknown-linux-gnu --target-dir target/plugin-rpi
+    {{docker}} cargo zigbuild --release --target aarch64-unknown-linux-gnu --target-dir target/plugin-rpi
 
 collect-rpi:
     rm -rf build-rpi
