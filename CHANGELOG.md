@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0] - 2026-12-14
+
+### 🚀 Features
+
+- *(gif)* Play an animation over and over, once, once each time its key is pressed, or while its key is held, with the new Play setting
+- *(gif)* Play animated WebP and APNG files, and still images
+
 ## [0.6.0] - 2026-12-14
 
 ### 🚀 Features
