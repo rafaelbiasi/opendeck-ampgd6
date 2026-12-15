@@ -30,7 +30,7 @@ use crate::{
         COL_COUNT, CandidateDevice, ENCODER_COUNT, KEY_COUNT, Kind, ROW_COUNT,
         get_image_format_for_key,
     },
-    sleep,
+    rgb, sleep,
 };
 
 const IMAGE_CACHE_LIMIT: usize = 64;
@@ -261,6 +261,8 @@ pub async fn device_task(candidate: CandidateDevice, token: CancellationToken) {
         .insert(candidate.id.clone(), device.clone());
 
     if register(&candidate, &token).await {
+        // A reconnected device is back to the LED color of its firmware
+        rgb::restore(&candidate.id).await;
         run_device(&device, &candidate, &token).await;
     }
 
@@ -394,6 +396,30 @@ async fn is_dark(device_id: &str) -> bool {
     let io_lock = device_io_lock(device_id).await;
     let io = io_lock.lock().await;
     io.brightness == 0
+}
+
+/// The LED strip command of the D6, as the official software sends it: `CRT` without the
+/// two zeros of the other commands, `Ad`, the number of LEDs, then their colors
+fn led_report(colors: &[[u8; 3]]) -> Vec<u8> {
+    let mut report = b"\0CRTAd".to_vec();
+    report.push(colors.len() as u8);
+    report.extend(colors.iter().flatten());
+    report
+}
+
+/// Sets the colors of the LED strip. Returns false if the device is not connected.
+pub async fn write_led_colors(device_id: &str, colors: &[[u8; 3]]) -> Result<bool, MirajazzError> {
+    let Some(device) = DEVICES.read().await.get(device_id).cloned() else {
+        return Ok(false);
+    };
+    let io_lock = device_io_lock(device_id).await;
+    let _io = io_lock.lock().await;
+    with_write_timeout(
+        "LED colors",
+        device.write_extended_data(&mut led_report(colors)),
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Handles errors, returning true if should continue, returning false if an error is fatal
@@ -1929,6 +1955,12 @@ mod tests {
 
         assert!(started.elapsed() >= PAGE_SWITCH_TIMEOUT);
         assert!(!batch.has_images());
+    }
+
+    #[test]
+    fn led_report_matches_the_official_software() {
+        let report = super::led_report(&[[1, 2, 3], [4, 5, 6]]);
+        assert_eq!(report, b"\0CRT\x41\x64\x02\x01\x02\x03\x04\x05\x06");
     }
 
     #[test]

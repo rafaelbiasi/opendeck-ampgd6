@@ -28,6 +28,7 @@ mod inputs;
 mod mappings;
 mod pages;
 mod parent_watchdog;
+mod rgb;
 mod sleep;
 mod watcher;
 
@@ -162,6 +163,7 @@ impl openaction::ActionEventHandler for ActionEventHandler {
                 }
             }
         } else {
+            rgb::key_down(&event.action, &event.device, &event.payload.settings);
             pages::key_down(&event.action, event.context, event.device);
         }
         Ok(())
@@ -186,6 +188,8 @@ impl openaction::ActionEventHandler for ActionEventHandler {
         if event.action == animated_gif::ACTION_UUID {
             let key = key_position(event.payload.coordinates);
             animated_gif::start(event.context, event.device, key, &event.payload.settings).await;
+        } else {
+            rgb::settings_changed(&event.action, &event.device, &event.payload.settings);
         }
         Ok(())
     }
@@ -218,6 +222,7 @@ impl openaction::ActionEventHandler for ActionEventHandler {
 
 async fn shutdown() {
     animated_gif::stop_all().await;
+    rgb::stop_all();
 
     let tokens = TOKENS.write().await;
 
