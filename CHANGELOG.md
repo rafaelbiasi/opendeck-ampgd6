@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.0] - 2026-12-14
+
+### 🚀 Features
+
+- *(rgb)* Set the color of the LED strip of the D6, with the LED Color and LED Off actions. The D6 takes the colors after its LED button is pressed twice in a row
+
+### 📚 Documentation
+
+- *(rgb)* Explain how to let the D6 take colors from the computer
+
 ## [0.5.1] - 2026-12-14
 
 ### 🐛 Bug Fixes
