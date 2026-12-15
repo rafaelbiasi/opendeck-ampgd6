@@ -146,6 +146,17 @@ pub struct KeyImage {
     data: Arc<Vec<u8>>,
 }
 
+#[cfg(test)]
+impl KeyImage {
+    /// An image to check where frames go, without the conversion of a real one
+    pub fn for_tests() -> Self {
+        Self {
+            hash: 0,
+            data: Arc::new(Vec::new()),
+        }
+    }
+}
+
 /// What has to be sent to a key
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyUpdate {

@@ -55,7 +55,7 @@
       "Name": "Animated GIF",
       "UUID": "st.lynx.plugins.opendeck-ampgd6.animatedgif",
       "Icon": "assets/actions/gif",
-      "Tooltip": "Play a GIF on the key",
+      "Tooltip": "Play a GIF, WebP or PNG animation on the key",
       "PropertyInspectorPath": "propertyInspector/animatedGif.html",
       "Controllers": ["Keypad"],
       "SupportedInMultiActions": false,
