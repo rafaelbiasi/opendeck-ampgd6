@@ -43,6 +43,8 @@ The plugin adds these actions to the "Hardware" category:
 - **LED Color**: sets the color of the LED strip. Pick it in the key settings, where a new color shows up right away
 - **LED Off**: turns the LED strip off
 
+The LED actions need the D6 in the right lighting mode, see [LED strip](#led-strip).
+
 ### Pages
 
 Pages are the profiles named with just a number: `1`, `2`, `3` and so on. Other profiles stay out of the way. Without any numbered profile, every profile is a page, starting with `Default`. Place the buttons on each page, preferably on the same keys.
@@ -59,9 +61,11 @@ Page switching needs OpenDeck 2.6.0 or newer. On Linux it is faster with `gdbus`
 
 ### LED strip
 
+The D6 only takes colors from the computer in one of its lighting modes. Press the LED button of the D6 twice in a row to get there, then use **LED Color** or **LED Off**. In the other modes the D6 ignores them, and so it does with the official software.
+
 - The color is kept until OpenDeck closes, and set again when the device reconnects. Until a key sets it, the D6 shows the lighting of its firmware
 - The plugin can't pick the effects of the D6 itself: the official software has no command for them either
-- Uses the command that the official software sends to the original D6 (3142:0007). The Rev. 2 may need another one
+- Tested with the original D6 (3142:0007). The Rev. 2 may need another command
 
 ## Troubleshooting
 
