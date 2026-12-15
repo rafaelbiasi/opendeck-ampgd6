@@ -60,6 +60,25 @@
       "Controllers": ["Keypad"],
       "SupportedInMultiActions": false,
       "States": [{ "Image": "assets/actions/gif" }]
+    },
+    {
+      "Name": "LED Color",
+      "UUID": "st.lynx.plugins.opendeck-ampgd6.ledcolor",
+      "Icon": "assets/actions/ledcolor",
+      "Tooltip": "Set the color of the LED strip",
+      "PropertyInspectorPath": "propertyInspector/ledColor.html",
+      "Controllers": ["Keypad"],
+      "SupportedInMultiActions": true,
+      "States": [{ "Image": "assets/actions/ledcolor" }]
+    },
+    {
+      "Name": "LED Off",
+      "UUID": "st.lynx.plugins.opendeck-ampgd6.ledoff",
+      "Icon": "assets/actions/ledoff",
+      "Tooltip": "Turn the LED strip off",
+      "Controllers": ["Keypad"],
+      "SupportedInMultiActions": true,
+      "States": [{ "Image": "assets/actions/ledoff" }]
     }
   ],
   "DeviceNamespace": "d6"
