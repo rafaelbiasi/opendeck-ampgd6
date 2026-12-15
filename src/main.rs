@@ -162,6 +162,8 @@ impl openaction::ActionEventHandler for ActionEventHandler {
                     report_error(event.device, err);
                 }
             }
+        } else if event.action == animated_gif::ACTION_UUID {
+            animated_gif::key_down(&event.context).await;
         } else {
             rgb::key_down(&event.action, &event.device, &event.payload.settings);
             pages::key_down(&event.action, event.context, event.device);
@@ -175,6 +177,7 @@ impl openaction::ActionEventHandler for ActionEventHandler {
         _outbound: &mut OutboundEventManager,
     ) -> EventHandlerResult {
         if event.action == animated_gif::ACTION_UUID {
+            animated_gif::key_up(&event.context).await;
             animated_gif::run_command(&event.payload.settings);
         }
         Ok(())

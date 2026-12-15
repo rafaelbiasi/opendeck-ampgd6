@@ -38,7 +38,7 @@ The plugin adds these actions to the "Hardware" category:
 - **Previous Page** / **Next Page**: switch between pages, wrapping around at the ends
 - **Page Counter**: shows the current page, press it to go to the first one
 - **Sleep**: turns the screen off. Any key turns it back on and still does its thing, except for the sleep button itself
-- **Animated GIF**: plays a GIF from your computer on the key, and can run a command when the key is released
+- **Animated GIF**: plays a GIF, WebP or PNG animation from your computer on the key, and can run a command when the key is released
 
 - **LED Color**: sets the color of the LED strip. Pick it in the key settings, where a new color shows up right away
 - **LED Off**: turns the LED strip off
@@ -53,9 +53,11 @@ Page switching needs OpenDeck 2.6.0 or newer. On Linux it is faster with `gdbus`
 
 ### Animated GIFs
 
+- GIF, WebP and APNG animations are played, and so are still images. A file is recognized by its content, whatever its extension
+- **Play** sets when it plays: over and over, once when the key shows up (then the last frame stays), once each time the key is pressed, or while the key is held. The last two show the first frame in between
 - Files up to 25 MB, 2048x2048 and 500 frames. Frames are limited to 10 per second, faster GIFs skip some of them
 - The firmware stops reporting key presses when it gets too many images. Every animated key counts, from this plugin or any other, so all of them take turns, at about 8 images per second in total: the more animations on a page, the slower each one gets
-- The key always shows the GIF: no title, and no effect when pressed
+- The key always shows the animation: no title, and no effect when pressed besides what **Play** asks for
 - GIFs pause while the brightness is zero, like when OpenDeck puts an idle device to sleep
 - The command runs in the system shell with your user's permissions. Check it before using a profile made by someone else
 
