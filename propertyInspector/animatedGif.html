@@ -15,16 +15,18 @@
 				const socket = new WebSocket("ws://localhost:" + port);
 				const path = document.getElementById("path");
 				const play = document.getElementById("play");
+				const pace = document.getElementById("pace");
 				const command = document.getElementById("command");
 				path.value = action.payload.settings.path || "";
 				play.value = action.payload.settings.play || "loop";
+				pace.value = action.payload.settings.pace || "exact";
 				command.value = action.payload.settings.command || "";
 
 				socket.onopen = () => socket.send(JSON.stringify({ event: registerEvent, uuid }));
 				save = () => socket.send(JSON.stringify({
 					event: "setSettings",
 					context: action.context,
-					payload: { path: path.value.trim(), play: play.value, command: command.value.trim() }
+					payload: { path: path.value.trim(), play: play.value, pace: pace.value, command: command.value.trim() }
 				}));
 			}
 		</script>
@@ -40,6 +42,12 @@
 			<option value="press">Once each time the key is pressed</option>
 			<option value="hold">While the key is held</option>
 		</select>
+		<label for="pace">Fast animations</label>
+		<select id="pace" onchange="save()">
+			<option value="exact">Keep their speed</option>
+			<option value="even">Move evenly, up to 25% slower</option>
+		</select>
+		<p>The device can't show every frame of a fast animation, so some are skipped.</p>
 		<label for="command">Command to run when the key is released (optional)</label>
 		<input id="command" onchange="save()" placeholder="xdg-open https://example.com" />
 	</body>

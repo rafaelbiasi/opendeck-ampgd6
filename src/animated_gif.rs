@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     TRACKER,
-    device::{KeyImage, device_kind, encode_key_image, show_key_image},
+    device::{IMAGE_INTERVAL, KeyImage, device_kind, encode_key_image, show_key_image},
     mappings::Kind,
 };
 
@@ -44,8 +44,6 @@ const MAX_SOURCE_FRAMES: usize = 5000;
 const MAX_FRAMES: usize = 500;
 /// A static image is only sent again if something else was drawn over it
 const STILL_FRAME_DELAY: Duration = Duration::from_secs(1);
-/// The firmware loses key presses while it draws, so leave it some time in between
-const MIN_FRAME_DELAY: Duration = Duration::from_millis(100);
 const CACHED_GIFS: usize = 8;
 /// OpenDeck can announce the keys just before the device is ready
 const DEVICE_WAIT_ATTEMPTS: usize = 25;
@@ -92,6 +90,89 @@ impl Playback {
     }
 }
 
+/// How to play an animation with more frames per second than the device can take
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Pace {
+    /// Keeps its speed, and skips the frames there is no time for
+    Exact,
+    /// Skips the same number of frames each time, which can make it up to 25% slower
+    Even,
+}
+
+impl Pace {
+    fn from_settings(settings: &SettingsValue) -> Self {
+        match setting(settings, "pace") {
+            Some("even") => Self::Even,
+            _ => Self::Exact,
+        }
+    }
+}
+
+/// Picks the frames to play, at least `interval` apart
+struct FramePicker {
+    pace: Pace,
+    interval: Duration,
+    /// When each picked frame shows up
+    starts: Vec<Duration>,
+    /// Where the source frames end so far
+    end: Duration,
+    /// The source time since the last picked frame, for `Pace::Even`
+    covered: Duration,
+}
+
+impl FramePicker {
+    fn new(pace: Pace, interval: Duration) -> Self {
+        Self {
+            pace,
+            interval,
+            starts: Vec::new(),
+            end: Duration::ZERO,
+            covered: Duration::ZERO,
+        }
+    }
+
+    /// Takes the next source frame, returns whether to play it
+    fn pick(&mut self, delay: Duration) -> bool {
+        let start = self.end;
+        let earliest = self.starts.last().map(|last| *last + self.interval);
+
+        match self.pace {
+            Pace::Exact => {
+                self.end += delay;
+                // It may show up late, as long as the next one hasn't taken its place
+                let shown_at = earliest.map_or(start, |earliest| earliest.max(start));
+                if shown_at >= self.end {
+                    return false;
+                }
+                self.starts.push(shown_at);
+            }
+            Pace::Even => {
+                // Frames that fill 80% of the interval are stretched to fill it
+                if earliest.is_some() && self.covered < self.interval * 4 / 5 {
+                    self.covered += delay;
+                    self.end += delay;
+                    return false;
+                }
+                let start = earliest.map_or(start, |earliest| earliest.max(start));
+                self.starts.push(start);
+                self.covered = delay;
+                self.end = start + delay;
+            }
+        }
+        true
+    }
+
+    /// How long each picked frame stays
+    fn delays(&self) -> Vec<Duration> {
+        let ends = self.starts.iter().skip(1).copied().chain([self.end]);
+        self.starts
+            .iter()
+            .zip(ends)
+            .map(|(start, end)| end.saturating_sub(*start).max(self.interval))
+            .collect()
+    }
+}
+
 /// How a run of frames ended
 #[derive(Debug, PartialEq, Eq)]
 enum Played {
@@ -112,6 +193,7 @@ struct GifKey {
     modified: Option<SystemTime>,
     size: u64,
     revision: &'static str,
+    pace: Pace,
 }
 
 /// Animations by action context. Frames are only sent with this locked, so none can show
@@ -147,6 +229,7 @@ pub async fn start(
     };
 
     let playback = Playback::from_settings(settings);
+    let pace = Pace::from_settings(settings);
     let token = CancellationToken::new();
     let (input, input_rx) = watch::channel(Input::default());
     ANIMATIONS.lock().await.insert(
@@ -162,7 +245,7 @@ pub async fn start(
 
     TRACKER.spawn(async move {
         let result = tokio::select! {
-            result = play(&context, &device_id, &path, playback, input_rx, &token) => result,
+            result = play(&context, &device_id, &path, playback, pace, input_rx, &token) => result,
             _ = token.cancelled() => return,
         };
 
@@ -233,11 +316,12 @@ async fn play(
     device_id: &str,
     path: &Path,
     playback: Playback,
+    pace: Pace,
     input: watch::Receiver<Input>,
     token: &CancellationToken,
 ) -> Result<(), GifError> {
     let kind = wait_for_device(device_id).await?;
-    let frames = load(path, kind, token).await?;
+    let frames = load(path, kind, pace, token).await?;
     log::info!(
         "Playing {} ({} frames, {:?})",
         path.display(),
@@ -299,6 +383,9 @@ impl<S: Screen> Player<S> {
             return;
         };
         let never = |_: &Input| false;
+        // The key already shows the first frame when it is pressed. Going straight to the
+        // next one makes the press visible right away.
+        let after_first = &frames[1..];
 
         match playback {
             Playback::Loop => while self.play_through(frames, never).await != Played::Stopped {},
@@ -310,7 +397,7 @@ impl<S: Screen> Player<S> {
             Playback::Press => loop {
                 let seen = self.input.borrow_and_update().presses;
                 if !self.hold(first, |input| input.presses != seen).await
-                    || self.play_through(frames, never).await == Played::Stopped
+                    || self.play_through(after_first, never).await == Played::Stopped
                 {
                     return;
                 }
@@ -319,12 +406,13 @@ impl<S: Screen> Player<S> {
                 if !self.hold(first, |input| input.pressed).await {
                     return;
                 }
+                let mut next_frames = after_first;
                 loop {
-                    match self.play_through(frames, |input| !input.pressed).await {
+                    match self.play_through(next_frames, |input| !input.pressed).await {
                         Played::Stopped => return,
                         Played::Interrupted => break,
                         Played::Completed if !self.input.borrow().pressed => break,
-                        Played::Completed => {}
+                        Played::Completed => next_frames = frames,
                     }
                 }
             },
@@ -337,11 +425,14 @@ impl<S: Screen> Player<S> {
         frames: &[Frame],
         interrupt: impl Fn(&Input) -> bool,
     ) -> Played {
+        // Adding up the delays keeps the pace, however long it takes to show a frame
+        let mut next_at = Instant::now();
         for frame in frames {
             if !self.screen.show(frame).await {
                 return Played::Stopped;
             }
-            if self.wait(frame.delay, &interrupt).await {
+            next_at += frame.delay;
+            if self.wait_until(next_at, &interrupt).await {
                 return Played::Interrupted;
             }
         }
@@ -357,15 +448,17 @@ impl<S: Screen> Player<S> {
             }
             // The renderer skips an image the key already shows, but this draws it again
             // after something else was drawn over it
-            if self.wait(STILL_FRAME_DELAY, &until).await {
+            if self
+                .wait_until(Instant::now() + STILL_FRAME_DELAY, &until)
+                .await
+            {
                 return true;
             }
         }
     }
 
-    /// Waits for a delay, returns true as soon as `interrupt` says to stop waiting
-    async fn wait(&mut self, delay: Duration, interrupt: &impl Fn(&Input) -> bool) -> bool {
-        let deadline = Instant::now() + delay;
+    /// Waits for a deadline, returns true as soon as `interrupt` says to stop waiting
+    async fn wait_until(&mut self, deadline: Instant, interrupt: &impl Fn(&Input) -> bool) -> bool {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => return false,
@@ -397,6 +490,7 @@ async fn wait_for_device(device_id: &str) -> Result<Kind, GifError> {
 async fn load(
     path: &Path,
     kind: Kind,
+    pace: Pace,
     token: &CancellationToken,
 ) -> Result<Arc<Vec<Frame>>, GifError> {
     let metadata = tokio::fs::metadata(path).await?;
@@ -412,6 +506,7 @@ async fn load(
         modified: metadata.modified().ok(),
         size: metadata.len(),
         revision: kind.id_suffix(),
+        pace,
     };
     let cell = GIFS
         .lock()
@@ -424,7 +519,7 @@ async fn load(
         .get_or_try_init(|| async {
             let path = path.to_path_buf();
             let token = token.clone();
-            let frames = spawn_blocking(move || decode(&path, &kind, &token)).await??;
+            let frames = spawn_blocking(move || decode(&path, &kind, pace, &token)).await??;
             Ok::<_, GifError>(Arc::new(frames))
         })
         .await?;
@@ -483,43 +578,44 @@ fn check_dimensions((width, height): (u32, u32)) -> Result<(), GifError> {
 
 /// Decodes and converts an animation one frame at a time, as a decoded frame can take
 /// megabytes
-fn decode(path: &Path, kind: &Kind, token: &CancellationToken) -> Result<Vec<Frame>, GifError> {
-    let mut frames: Vec<Frame> = Vec::new();
+fn decode(
+    path: &Path,
+    kind: &Kind,
+    pace: Pace,
+    token: &CancellationToken,
+) -> Result<Vec<Frame>, GifError> {
+    let mut images: Vec<KeyImage> = Vec::new();
+    let mut picker = FramePicker::new(pace, *IMAGE_INTERVAL);
     for (index, frame) in open_frames(path)?.enumerate() {
         if token.is_cancelled() {
             return Err("cancelled".into());
         }
-        if index >= MAX_SOURCE_FRAMES || frames.len() > MAX_FRAMES {
+        if index >= MAX_SOURCE_FRAMES || images.len() > MAX_FRAMES {
             return Err("the animation is too long".into());
         }
         let frame = frame?;
-        let delay = frame_delay(frame.delay().numer_denom_ms());
+        if !picker.pick(frame_delay(frame.delay().numer_denom_ms())) {
+            continue;
+        }
 
-        // Skip frames that would be too fast, keeping the speed of the animation
-        match frames.last_mut() {
-            Some(last) if last.delay < MIN_FRAME_DELAY => last.delay += delay,
-            _ => {
-                let mut buffer = frame.into_buffer();
-                for pixel in buffer.pixels_mut() {
-                    if pixel.0[3] == 0 {
-                        pixel.0 = [0, 0, 0, 255];
-                    }
-                }
-                frames.push(Frame {
-                    image: encode_key_image(kind, DynamicImage::ImageRgba8(buffer))?,
-                    delay,
-                });
+        let mut buffer = frame.into_buffer();
+        for pixel in buffer.pixels_mut() {
+            if pixel.0[3] == 0 {
+                pixel.0 = [0, 0, 0, 255];
             }
         }
+        images.push(encode_key_image(kind, DynamicImage::ImageRgba8(buffer))?);
     }
 
-    let min_delay = match frames.len() {
-        1 => STILL_FRAME_DELAY,
-        _ => MIN_FRAME_DELAY,
-    };
-    match frames.last_mut() {
-        Some(last) => last.delay = last.delay.max(min_delay),
-        None => return Err("the image has no frames".into()),
+    let mut frames: Vec<Frame> = images
+        .into_iter()
+        .zip(picker.delays())
+        .map(|(image, delay)| Frame { image, delay })
+        .collect();
+    match frames.as_mut_slice() {
+        [] => return Err("the image has no frames".into()),
+        [still] => still.delay = still.delay.max(STILL_FRAME_DELAY),
+        _ => {}
     }
     Ok(frames)
 }
@@ -635,7 +731,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let frames = decode(&path, &Kind::AMPGD6, &CancellationToken::new());
+        let frames = decode(&path, &Kind::AMPGD6, Pace::Exact, &CancellationToken::new());
         std::fs::remove_file(path).unwrap();
         frames
     }
@@ -646,8 +742,47 @@ mod tests {
 
     #[test]
     fn slow_gifs_keep_every_frame() {
-        let frames = decode_gif("slow", &[100, 250, 500]).unwrap();
-        assert_eq!(delays(&frames), [100, 250, 500]);
+        let frames = decode_gif("slow", &[150, 250, 500]).unwrap();
+        assert_eq!(delays(&frames), [150, 250, 500]);
+    }
+
+    /// The source frames that are played, and for how long, of `count` equal ones
+    fn picked(pace: Pace, delay: u64, count: usize) -> (Vec<usize>, Vec<u128>) {
+        let mut picker = FramePicker::new(pace, Duration::from_millis(120));
+        let frames = (0..count)
+            .filter(|_| picker.pick(Duration::from_millis(delay)))
+            .collect();
+        let delays = picker.delays().iter().map(Duration::as_millis).collect();
+        (frames, delays)
+    }
+
+    #[test]
+    fn exact_pace_uses_every_chance_to_draw() {
+        assert_eq!(
+            picked(Pace::Exact, 80, 6),
+            (vec![0, 1, 3, 4], vec![120, 120, 120, 120])
+        );
+        assert_eq!(
+            picked(Pace::Exact, 100, 6),
+            (vec![0, 1, 2, 3, 4], vec![120, 120, 120, 120, 120])
+        );
+        assert_eq!(picked(Pace::Exact, 200, 3), (vec![0, 1, 2], vec![200; 3]));
+    }
+
+    #[test]
+    fn even_pace_skips_the_same_number_of_frames() {
+        assert_eq!(picked(Pace::Even, 100, 4), (vec![0, 1, 2, 3], vec![120; 4]));
+        assert_eq!(picked(Pace::Even, 50, 6), (vec![0, 2, 4], vec![120; 3]));
+        assert_eq!(picked(Pace::Even, 80, 6), (vec![0, 2, 4], vec![160; 3]));
+        assert_eq!(picked(Pace::Even, 200, 3), (vec![0, 1, 2], vec![200; 3]));
+    }
+
+    #[test]
+    fn pace_comes_from_the_settings() {
+        let pace = |pace: &str| Pace::from_settings(&serde_json::json!({ "pace": pace }));
+        assert_eq!(pace("even"), Pace::Even);
+        assert_eq!(pace("exact"), Pace::Exact);
+        assert_eq!(Pace::from_settings(&serde_json::json!({})), Pace::Exact);
     }
 
     #[test]
@@ -678,7 +813,7 @@ mod tests {
         GifEncoder::new(File::create(&path).unwrap())
             .encode_frame(image::Frame::new(RgbaImage::new(2, 2)))
             .unwrap();
-        let result = decode(&path, &Kind::AMPGD6, &token);
+        let result = decode(&path, &Kind::AMPGD6, Pace::Exact, &token);
         std::fs::remove_file(path).unwrap();
         assert!(result.is_err());
     }
@@ -694,10 +829,10 @@ mod tests {
         let token = CancellationToken::new();
 
         // A key that was removed must not break the others
-        let removed = load(&path, Kind::AMPGD6, &cancelled).await;
+        let removed = load(&path, Kind::AMPGD6, Pace::Exact, &cancelled).await;
         let (first, second) = tokio::join!(
-            load(&path, Kind::AMPGD6, &token),
-            load(&path, Kind::AMPGD6, &token)
+            load(&path, Kind::AMPGD6, Pace::Exact, &token),
+            load(&path, Kind::AMPGD6, Pace::Exact, &token)
         );
         std::fs::remove_file(path).unwrap();
 
@@ -718,7 +853,7 @@ mod tests {
         ] {
             let path = temp_path(name);
             image.save_with_format(&path, format).unwrap();
-            let frames = decode(&path, &Kind::AMPGD6, &CancellationToken::new());
+            let frames = decode(&path, &Kind::AMPGD6, Pace::Exact, &CancellationToken::new());
             std::fs::remove_file(path).unwrap();
             assert_eq!(frames.unwrap().len(), 1, "{name}");
         }
@@ -737,7 +872,7 @@ mod tests {
                 writer.write_image_data(&[index * 50; 4 * 4 * 4]).unwrap();
             }
         }
-        let frames = decode(&path, &Kind::AMPGD6, &CancellationToken::new());
+        let frames = decode(&path, &Kind::AMPGD6, Pace::Exact, &CancellationToken::new());
         std::fs::remove_file(path).unwrap();
         assert_eq!(delays(&frames.unwrap()), [200, 200, 200]);
     }
@@ -746,7 +881,7 @@ mod tests {
     fn files_that_are_not_images_fail() {
         let path = temp_path("text.gif");
         std::fs::write(&path, "not an image").unwrap();
-        let result = decode(&path, &Kind::AMPGD6, &CancellationToken::new());
+        let result = decode(&path, &Kind::AMPGD6, Pace::Exact, &CancellationToken::new());
         std::fs::remove_file(path).unwrap();
         assert!(result.is_err());
     }
@@ -857,17 +992,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn each_press_plays_the_animation_once() {
         let shown = record(Playback::Press, &[(1500, press), (1550, release)], 1850).await;
-        assert_eq!(
-            shown,
-            [
-                (0, 0),
-                (1000, 0),
-                (1500, 0),
-                (1600, 1),
-                (1700, 2),
-                (1800, 0)
-            ]
-        );
+        assert_eq!(shown, [(0, 0), (1000, 0), (1500, 1), (1600, 2), (1700, 0)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -875,7 +1000,7 @@ mod tests {
         let shown = record(Playback::Hold, &[(500, press), (850, release)], 900).await;
         assert_eq!(
             shown,
-            [(0, 0), (500, 0), (600, 1), (700, 2), (800, 0), (850, 0)]
+            [(0, 0), (500, 1), (600, 2), (700, 0), (800, 1), (850, 0)]
         );
     }
 

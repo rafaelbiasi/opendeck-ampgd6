@@ -36,7 +36,7 @@ Images go through one render worker per device: OpenDeck and the animations queu
 
 - **Never wait for the device or for `OUTBOUND_EVENT_MANAGER` in an event handler.** openaction holds that lock while a handler runs, so taking it again deadlocks the plugin. Use the `outbound` argument, queue a render command, or spawn on `TRACKER`. Report device errors with `report_error`, not `handle_error`.
 - **Every write to a registered device holds its `device_io_lock`.** mirajazz only locks per report, so another command could land in the middle of an image upload and corrupt it. Wrap writes in `with_write_timeout`.
-- **Don't raise the image rate without testing on a real D6.** The firmware stops reporting key presses when it gets too many images: about 17 per second broke it, 7 were fine. `REST_PER_IMAGE`, `MAX_REST`, `LARGE_BATCH_WRITE_DELAY` and `MIN_FRAME_DELAY` exist for this, and a regression shows up as dead keys, not as a failed test.
+- **Don't raise the image rate without testing on a real D6.** The firmware stops reporting key presses when it gets too many images: about 17 per second broke it, 7 were fine. `DEFAULT_IMAGE_INTERVAL` (also the pace of the animations), `MIN_REST`, `MAX_REST` and `LARGE_BATCH_WRITE_DELAY` exist for this, and a regression shows up as dead keys, not as a failed test. To try another rate, set `OPENDECK_AMPGD6_IMAGE_INTERVAL` (milliseconds) instead of changing the default.
 - **Draw through the renderer**, so frames share that budget and the sleep and brightness states are respected.
 - **Background tasks must end on shutdown.** `TRACKER.wait()` waits for them, so give long-running ones a `CancellationToken` that `shutdown` cancels.
 - **Keep the data URLs of images out of the logs.**
