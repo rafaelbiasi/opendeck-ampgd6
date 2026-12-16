@@ -37,15 +37,22 @@ const IMAGE_CACHE_LIMIT: usize = 64;
 // OpenDeck clears the screen on a page switch and only then renders and sends each key.
 // Wait for the whole page, so the old one is replaced at once instead of going black.
 const PAGE_SWITCH_TIMEOUT: Duration = Duration::from_millis(300);
-const PAGE_SWITCH_QUIET: Duration = Duration::from_millis(100);
+const PAGE_SWITCH_QUIET: Duration = Duration::from_millis(50);
 const IMAGE_BATCH_WINDOW: Duration = Duration::from_millis(1);
 // Long enough not to cut off intentional holds (push-to-talk, hold actions). A lost
 // release is also recovered as soon as the same key is pressed again.
 const STUCK_BUTTON_TIMEOUT: Duration = Duration::from_secs(60);
 const HID_READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// The D6 stops reporting its keys when it gets too many images, no matter for how many
-/// keys: around 17 per second did it, while 7 were fine. So it rests after each draw.
-const REST_PER_IMAGE: Duration = Duration::from_millis(120);
+/// keys: around 17 per second did it, while 7 were fine. So it rests after each draw,
+/// counting from the start of the draw.
+const DEFAULT_IMAGE_INTERVAL: Duration = Duration::from_millis(120);
+/// Overrides the interval, in milliseconds, to find out how much a device can take
+const IMAGE_INTERVAL_VARIABLE: &str = "OPENDECK_AMPGD6_IMAGE_INTERVAL";
+/// The shortest one is about the rate that is known to break the keys
+const IMAGE_INTERVAL_LIMITS: (u64, u64) = (60, 400);
+/// The rest after a draw that was slow enough to use up its interval
+const MIN_REST: Duration = Duration::from_millis(40);
 /// Only page switches and the like send enough images at once to get here
 const MAX_REST: Duration = Duration::from_millis(400);
 /// Keys that change again this soon are animated, and take turns
@@ -59,6 +66,25 @@ const DEFAULT_BRIGHTNESS: u8 = 50;
 // still holds it, USB enumeration is late, ...), so keep retrying.
 const INIT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_INIT_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// The time between two images, also the pace of the animations
+pub static IMAGE_INTERVAL: LazyLock<Duration> = LazyLock::new(|| {
+    let setting = std::env::var(IMAGE_INTERVAL_VARIABLE).ok();
+    let interval = parse_image_interval(setting.as_deref());
+    if interval < DEFAULT_IMAGE_INTERVAL {
+        log::warn!("Sending an image every {:?}, keys may stop working", interval);
+    }
+    interval
+});
+
+fn parse_image_interval(setting: Option<&str>) -> Duration {
+    let (min, max) = IMAGE_INTERVAL_LIMITS;
+    setting
+        .and_then(|millis| millis.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_IMAGE_INTERVAL, |millis| {
+            Duration::from_millis(millis.clamp(min, max))
+        })
+}
 
 static DEVICE_RENDERERS: LazyLock<Mutex<HashMap<String, Arc<DeviceRenderHandle>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1102,9 +1128,19 @@ impl RenderBatch {
     }
 }
 
-/// How long the device rests after drawing some images
-fn rest_after(images: usize) -> Duration {
-    (REST_PER_IMAGE * images as u32).min(MAX_REST)
+/// Images that were sent to the device
+struct Drawn {
+    images: usize,
+    started: Instant,
+    finished: Instant,
+}
+
+impl Drawn {
+    /// When the device is ready for more images
+    fn rested_at(&self, interval: Duration) -> Instant {
+        let rest = (interval * self.images as u32).min(MAX_REST);
+        (self.started + rest).max(self.finished + MIN_REST)
+    }
 }
 
 /// Waits until the device has rested. Newer images replace the ones that are waiting.
@@ -1262,7 +1298,7 @@ async fn enqueue_render_command(
     Err(MirajazzError::BadData)
 }
 
-/// Draws a batch, returns how many images were sent
+/// Draws a batch, returns what was sent to the device, if anything
 #[allow(clippy::too_many_arguments)]
 async fn process_render_batch(
     device: &Device,
@@ -1273,14 +1309,14 @@ async fn process_render_batch(
     converted_image_cache: &mut LruCache<ConvertedImageCacheKey, Arc<Vec<u8>>>,
     shown: &mut [Option<KeyImage>; KEY_COUNT],
     batch: RenderBatch,
-) -> Result<usize, MirajazzError> {
+) -> Result<Option<Drawn>, MirajazzError> {
     let io_lock = device_io_lock(device_id).await;
 
     if batch.clear_all && !batch.has_images() && !batch.redraw {
         let _io = io_lock.lock().await;
         clear_screen(device, device_id, kind, black_frames).await?;
         shown.fill(None);
-        return Ok(0);
+        return Ok(None);
     }
 
     let RenderBatch {
@@ -1368,7 +1404,7 @@ async fn process_render_batch(
 
     let images = uploads.len();
     if images == 0 {
-        return Ok(0);
+        return Ok(None);
     }
 
     // Deterministic device write order
@@ -1393,11 +1429,14 @@ async fn process_render_batch(
         with_write_timeout("brightness", device.set_brightness(io.brightness)).await?;
     }
 
+    let started = Instant::now();
+    let mut bytes = 0;
     for (index, image) in uploads {
         let data = image
             .as_ref()
             .map_or(&black_frames[index], |image| &image.data);
         upload_button_image(device, kind, index as u8, data).await?;
+        bytes += data.len();
         shown[index] = image;
 
         if is_large_batch {
@@ -1406,7 +1445,19 @@ async fn process_render_batch(
     }
 
     commit(device).await?;
-    Ok(images)
+    let finished = Instant::now();
+    log::debug!(
+        "Sent {} images ({} bytes) to {} in {:?}",
+        images,
+        bytes,
+        device_id,
+        finished - started
+    );
+    Ok(Some(Drawn {
+        images,
+        started,
+        finished,
+    }))
 }
 
 async fn render_worker(
@@ -1489,9 +1540,9 @@ async fn render_worker(
             // A USB reset and the system waking up ask for a redraw, and may have turned
             // the display on
             if std::mem::take(&mut batch.redraw) || turn_off {
-                turn_display_off(&device, &device_id).await.map(|()| 0)
+                turn_display_off(&device, &device_id).await.map(|()| None)
             } else {
-                Ok(0)
+                Ok(None)
             }
         } else {
             // Drawing can break the key input, so don't animate a screen nobody can see
@@ -1524,8 +1575,8 @@ async fn render_worker(
         };
 
         match result {
-            Ok(0) => {}
-            Ok(images) => rested_at = Instant::now() + rest_after(images),
+            Ok(None) => {}
+            Ok(Some(drawn)) => rested_at = drawn.rested_at(*IMAGE_INTERVAL),
             Err(err) => {
                 if !handle_error(&device_id, err).await {
                     break;
@@ -1655,7 +1706,8 @@ mod tests {
         BatchedRenderOp, KeyImage, KeyUpdate, PAGE_SWITCH_QUIET, PAGE_SWITCH_TIMEOUT,
         RenderBatch, RenderCommand, build_render_assets, collect_page,
         converted_image_cache_key, image_reports, normalize_button_image, plan_key_update,
-        rest_after, wait_for_rest, MAX_REST, REST_PER_IMAGE,
+        wait_for_rest, DEFAULT_IMAGE_INTERVAL, Drawn, MAX_REST, MIN_REST,
+        parse_image_interval,
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1798,9 +1850,34 @@ mod tests {
 
     #[test]
     fn more_images_need_a_longer_rest() {
-        assert_eq!(rest_after(1), REST_PER_IMAGE);
-        assert_eq!(rest_after(2), REST_PER_IMAGE * 2);
-        assert_eq!(rest_after(KEY_COUNT), MAX_REST);
+        let started = Instant::now();
+        let interval = DEFAULT_IMAGE_INTERVAL;
+        let rest = |images, upload| {
+            let drawn = Drawn {
+                images,
+                started,
+                finished: started + upload,
+            };
+            drawn.rested_at(interval) - started
+        };
+        let fast = Duration::from_millis(10);
+
+        // The upload is part of the interval
+        assert_eq!(rest(1, fast), interval);
+        assert_eq!(rest(2, fast), interval * 2);
+        assert_eq!(rest(KEY_COUNT, fast), MAX_REST);
+        // But the device always gets some rest
+        assert_eq!(rest(1, interval), interval + MIN_REST);
+    }
+
+    #[test]
+    fn image_interval_can_be_overridden() {
+        let parse = parse_image_interval;
+        assert_eq!(parse(None), DEFAULT_IMAGE_INTERVAL);
+        assert_eq!(parse(Some("fast")), DEFAULT_IMAGE_INTERVAL);
+        assert_eq!(parse(Some(" 90 ")), Duration::from_millis(90));
+        assert_eq!(parse(Some("0")), Duration::from_millis(60));
+        assert_eq!(parse(Some("5000")), Duration::from_millis(400));
     }
 
     #[tokio::test]
@@ -1940,9 +2017,9 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             // OpenDeck sends each image at least 10ms after clearing the screen
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
             tx.send(set_image(0, 1)).unwrap();
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
             tx.send(set_image(1, 2)).unwrap();
             tx.closed().await;
         });

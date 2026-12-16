@@ -55,7 +55,8 @@ Page switching needs OpenDeck 2.6.0 or newer. On Linux it is faster with `gdbus`
 
 - GIF, WebP and APNG animations are played, and so are still images. A file is recognized by its content, whatever its extension
 - **Play** sets when it plays: over and over, once when the key shows up (then the last frame stays), once each time the key is pressed, or while the key is held. The last two show the first frame in between
-- Files up to 25 MB, 2048x2048 and 500 frames. Frames are limited to 10 per second, faster GIFs skip some of them
+- Files up to 25 MB, 2048x2048 and 500 frames. A key shows about 8 frames per second at most, faster animations skip some of them
+- **Fast animations** sets how they skip them: keeping the speed of the animation, or moving evenly, which can make it up to 25% slower. Try the second one if an animation stutters
 - The firmware stops reporting key presses when it gets too many images. Every animated key counts, from this plugin or any other, so all of them take turns, at about 8 images per second in total: the more animations on a page, the slower each one gets
 - The key always shows the animation: no title, and no effect when pressed besides what **Play** asks for
 - GIFs pause while the brightness is zero, like when OpenDeck puts an idle device to sleep
@@ -72,6 +73,10 @@ The D6 only takes colors from the computer in one of its lighting modes. Press t
 ## Troubleshooting
 
 Set `OPENDECK_AMPGD6_LOG=debug` (or `trace`) in the environment OpenDeck runs in to get verbose plugin logs, including every raw button report.
+
+### Trying a faster image rate
+
+`OPENDECK_AMPGD6_IMAGE_INTERVAL` sets the time between images in milliseconds, from 60 to 400. The default is 120, about 8 images per second. Shorter ones make animations smoother, above all with several of them on a page, but **keys can stop working until a replug**: around 17 images per second is known to break them. With the debug log, the plugin also writes how long each upload takes.
 
 ### Keys stop working until a replug (Linux)
 
