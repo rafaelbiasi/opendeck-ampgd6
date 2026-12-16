@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.0] - 2026-12-15
+
+### 🚀 Features
+
+- *(gif)* Smoother animations: more frames per second for some of them, and no delay when they are played by a key press
+- *(gif)* Choose whether a fast animation keeps its speed or moves evenly, with the new Fast animations setting
+- *(device)* Change the time between images with `OPENDECK_AMPGD6_IMAGE_INTERVAL`, to find out how much a device can take
+
+### ⚡ Performance
+
+- *(device)* Show a new page up to 50 ms sooner
+
 ## [0.7.0] - 2026-12-14
 
 ### 🚀 Features
